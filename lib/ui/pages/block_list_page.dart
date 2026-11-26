@@ -1,0 +1,1394 @@
+/// 封禁列表页。
+library;
+
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../../models/models.dart';
+import '../../services/app_controller.dart';
+import '../../services/block_list_rules.dart';
+import '../../services/domain_string_rules.dart';
+import '../../services/firewall_service.dart';
+import '../theme.dart';
+import '../widgets/common.dart';
+
+class BlockListPage extends StatelessWidget {
+  const BlockListPage({super.key, required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    // 列表 / 快照命中 / 连接态各自切片；不再挂整棵 AppController
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        controller.targetsTick,
+        controller.snapshotTick,
+        controller.sessionTick,
+      ]),
+      builder: (context, _) => _buildBody(context),
+    );
+  }
+
+  Widget _buildBody(BuildContext context) {
+    final c = controller;
+    final snap = c.snapshot;
+    final targets = c.targets;
+
+    final enabled = targets.where((t) => t.enabled).toList();
+    final riskCount = enabled.where((t) {
+      if (snap == null) return false;
+      return !snap.forwardBlocked(t.ip);
+    }).length;
+    // 只统计「我的封禁目标」命中包数（不包括其他 DROP 规则），随自动刷新更新。
+    final hitTotal = snap == null
+        ? 0
+        : enabled.fold<int>(0, (s, t) => s + snap.hitPackets(t.ip));
+
+    // 统计 + 列表占上方弹性空间，持久化文件固定贴底，避免中间留白。
+    return Padding(
+      padding: AppTokens.pagePadding,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 概览：只聚焦我的封禁目标
+          Row(
+            children: [
+              _StatCard(
+                label: '封禁目标',
+                value: '${enabled.length}',
+                unit: '/ ${targets.length} 条',
+                icon: Icons.block,
+                color: SemanticColors.danger(context),
+              ),
+              const SizedBox(width: 10),
+              _StatCard(
+                label: 'FORWARD 已生效',
+                value: '${snap == null ? 0 : enabled.where((t) => snap.forwardBlocked(t.ip)).length}',
+                unit: '条',
+                icon: Icons.swap_horiz,
+                color: SemanticColors.info(context),
+              ),
+              const SizedBox(width: 10),
+              _StatCard(
+                label: '累计命中',
+                value: '$hitTotal',
+                unit: '包',
+                icon: Icons.bolt_outlined,
+                color: hitTotal > 0 ? SemanticColors.danger(context) : SemanticColors.muted(context),
+              ),
+              const SizedBox(width: 10),
+              _StatCard(
+                label: '持久化已写入',
+                value: '${snap == null ? 0 : enabled.where((t) => snap.persisted(t.ip)).length}',
+                unit: '条',
+                icon: Icons.save_outlined,
+                color: SemanticColors.ok(context),
+              ),
+            ],
+          ),
+          if (snap != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                '命中计数仅统计列表内已启用目标 · 更新于 ${formatHms(snap.takenAt)}'
+                '${riskCount > 0 ? ' · $riskCount 条待修复' : ''}',
+                style: TextStyle(fontSize: 11.5, color: SemanticColors.muted(context)),
+              ),
+            ),
+          if (!c.connected)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: _Hint(
+                icon: Icons.info_outline,
+                text: '当前未连接路由器，列表仅保存本地；改列表后会自动尝试连接并下发。',
+                color: SemanticColors.warn(context),
+              ),
+            ),
+          const SizedBox(height: 10),
+          Expanded(
+            child: _BlockListsPane(host: this, controller: c),
+          ),
+          const SizedBox(height: 10),
+          LayoutBuilder(
+            builder: (context, constraints) {
+              // 矮窗口压缩持久化预览，给上方列表留空间。
+              final monoMax = MediaQuery.sizeOf(context).height < 760 ? 110.0 : 160.0;
+              return SectionCard(
+                title: '持久化文件 /etc/firewall.user',
+                padding: AppTokens.sectionPadding,
+                actions: [
+                  OutlinedButton.icon(
+                    onPressed: c.busy ? null : () => c.resyncPersistence(),
+                    icon: const Icon(Icons.save_alt, size: 16),
+                    label: const Text('仅同步写入'),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    onPressed: c.busy ? null : () => c.reloadFirewall(),
+                    icon: const Icon(Icons.restart_alt, size: 16),
+                    label: const Text('重启防火墙校验'),
+                  ),
+                ],
+                child: MonoBlock(
+                  snap?.firewallUser.isNotEmpty == true
+                      ? snap!.firewallUser
+                      : FirewallService.renderPersistenceBlockStatic(
+                          targets.where((e) => e.enabled).toList(),
+                          domains: c.domains.where((e) => e.enabled).toList(),
+                        ),
+                  maxHeight: monoMax,
+                ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _clearCounters(BuildContext context, AppController c) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清空计数'),
+        content: const Text('将执行 iptables -Z，清空 filter 表全部规则的包数与字节计数。此操作不影响封禁规则本身。'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('清空')),
+        ],
+      ),
+    );
+    if (ok == true) await c.clearCounters();
+  }
+
+  Future<void> _openAdd(BuildContext context, AppController c) async {
+    final result = await showDialog<_AddTargetsResult>(
+      context: context,
+      builder: (_) => _AddTargetsDialog(existingIps: {for (final t in c.targets) t.ip}),
+    );
+    if (result == null || result.targets.isEmpty) return;
+    final added = await c.addTargetsBatch(result.targets);
+    if (!context.mounted) return;
+    final skipped = result.duplicateCount + result.existingCount;
+    final parts = <String>[
+      '已新增 $added 条',
+      if (result.invalidCount > 0) '无效 ${result.invalidCount} 行',
+      if (skipped > 0) '跳过重复/已存在 $skipped 条',
+    ];
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(parts.join(' · '))));
+  }
+
+  Future<void> _openAddDomain(BuildContext context, AppController c) async {
+    final result = await showDialog<_AddDomainsResult>(
+      context: context,
+      builder: (_) => _AddDomainsDialog(
+        existingDomains: {
+          for (final t in c.domains) DomainStringRules.normalize(t.domain),
+        },
+      ),
+    );
+    if (result == null || result.targets.isEmpty) return;
+    final added = await c.addDomainsBatch(result.targets);
+    if (!context.mounted) return;
+    final skipped = result.duplicateCount + result.existingCount;
+    final parts = <String>[
+      '已新增域名 $added 条',
+      if (result.invalidCount > 0) '无效 ${result.invalidCount} 行',
+      if (skipped > 0) '跳过重复/已存在 $skipped 条',
+    ];
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(parts.join(' · '))));
+  }
+
+  Future<void> _exportRules(BuildContext context, AppController c) async {
+    if (c.targets.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('列表为空，无需导出')),
+      );
+      return;
+    }
+    try {
+      final text = BlockListRules.encode(c.targets);
+      final stamp = DateTime.now();
+      final name =
+          '封禁规则_${stamp.year}${_pad2(stamp.month)}${_pad2(stamp.day)}_${_pad2(stamp.hour)}${_pad2(stamp.minute)}.rules';
+      final uri = await FilePicker.saveFile(
+        dialogTitle: '导出规则',
+        fileName: name,
+        bytes: Uint8List.fromList(utf8.encode(text)),
+        mimeType: 'application/octet-stream',
+      );
+      if (!context.mounted) return;
+      if (uri == null) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已导出规则 ${c.targets.length} 条')),
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('导出规则失败：$e')),
+      );
+    }
+  }
+
+  Future<void> _importRules(BuildContext context, AppController c) async {
+    try {
+      final file = await FilePicker.pickFile(
+        dialogTitle: '导入规则',
+        type: FileType.custom,
+        allowedExtensions: const ['rules'],
+      );
+      if (file == null) return;
+      final bytes = await file.readAsBytes();
+      final text = utf8.decode(bytes, allowMalformed: true);
+      final parsed = BlockListRules.decode(text);
+      if (!context.mounted) return;
+      if (parsed.targets.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              parsed.invalidCount > 0
+                  ? '未解析到有效 IP（无效 ${parsed.invalidCount} 行）'
+                  : '规则文件中没有可导入的 IP',
+            ),
+          ),
+        );
+        return;
+      }
+      final existing = {for (final t in c.targets) t.ip};
+      final fresh = parsed.targets.where((t) => !existing.contains(t.ip)).toList();
+      final already = parsed.targets.length - fresh.length;
+      if (fresh.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('全部已在列表中（${parsed.targets.length} 条）')),
+        );
+        return;
+      }
+      final added = await c.addTargetsBatch(fresh);
+      if (!context.mounted) return;
+      final parts = <String>[
+        '已导入规则 $added 条',
+        if (parsed.invalidCount > 0) '无效 ${parsed.invalidCount} 行',
+        if (parsed.duplicateCount > 0) '文件内重复 ${parsed.duplicateCount}',
+        if (already > 0) '已存在 $already',
+      ];
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(parts.join(' · '))));
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('导入规则失败：$e')),
+      );
+    }
+  }
+
+  String _pad2(int v) => v.toString().padLeft(2, '0');
+
+  Future<void> _importDialog(BuildContext context, AppController c) async {
+    final ctl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('导入现网防火墙规则'),
+        content: SizedBox(
+          width: 620,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Text('粘贴路由器上 cat /etc/firewall.user 的内容，将自动解析其中的 iptables 封禁目标。',
+                  style: TextStyle(fontSize: 12.5)),
+              const SizedBox(height: 12),
+              TextField(
+                controller: ctl,
+                maxLines: 12,
+                style: const TextStyle(fontFamily: 'Menlo', fontSize: 12),
+                decoration: const InputDecoration(hintText: 'iptables -I FORWARD 1 -s 192.168.31.165 -j DROP'),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
+          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('解析导入')),
+        ],
+      ),
+    );
+    if (ok == true) await c.importFirewallUser(ctl.text);
+  }
+}
+
+/// IP / 域名两个列表共用一块弹性高度，用 Tab 切换，避免双 Expanded 挤爆矮窗口。
+class _BlockListsPane extends StatefulWidget {
+  const _BlockListsPane({required this.host, required this.controller});
+
+  final BlockListPage host;
+  final AppController controller;
+
+  @override
+  State<_BlockListsPane> createState() => _BlockListsPaneState();
+}
+
+class _BlockListsPaneState extends State<_BlockListsPane> with SingleTickerProviderStateMixin {
+  late final TabController _tabs;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabs = TabController(length: 2, vsync: this);
+    _tabs.addListener(() {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
+  void dispose() {
+    _tabs.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final host = widget.host;
+    final c = widget.controller;
+    final targets = c.targets;
+    final onIp = _tabs.index == 0;
+
+    return SectionCard(
+      expand: true,
+      title: onIp ? 'IP 封禁列表' : '域名 string 拦截',
+      padding: AppTokens.sectionPadding,
+      actions: [
+        SizedBox(
+          height: 32,
+          child: TabBar(
+            controller: _tabs,
+            isScrollable: true,
+            tabAlignment: TabAlignment.start,
+            labelPadding: const EdgeInsets.symmetric(horizontal: 12),
+            tabs: [
+              Tab(text: 'IP（${targets.length}）'),
+              Tab(text: '域名（${c.domains.length}）'),
+            ],
+          ),
+        ),
+        const SizedBox(width: 10),
+        if (onIp) ...[
+          OutlinedButton.icon(
+            onPressed: () => host._openAdd(context, c),
+            icon: const Icon(Icons.add, size: 16),
+            label: const Text('新增'),
+          ),
+          const SizedBox(width: 8),
+          OutlinedButton.icon(
+            onPressed: () => host._exportRules(context, c),
+            icon: const Icon(Icons.upload_file_outlined, size: 16),
+            label: const Text('导出规则'),
+          ),
+          const SizedBox(width: 8),
+          OutlinedButton.icon(
+            onPressed: () => host._importRules(context, c),
+            icon: const Icon(Icons.file_open_outlined, size: 16),
+            label: const Text('导入规则'),
+          ),
+          const SizedBox(width: 8),
+          OutlinedButton.icon(
+            onPressed: () => host._importDialog(context, c),
+            icon: const Icon(Icons.download_outlined, size: 16),
+            label: const Text('导入现网规则'),
+          ),
+          const SizedBox(width: 8),
+          OutlinedButton.icon(
+            onPressed: c.busy || !c.connected ? null : () => host._clearCounters(context, c),
+            icon: const Icon(Icons.restart_alt, size: 16),
+            label: const Text('清空计数'),
+          ),
+        ] else ...[
+          OutlinedButton.icon(
+            onPressed: () => host._openAddDomain(context, c),
+            icon: const Icon(Icons.add, size: 16),
+            label: const Text('新增域名'),
+          ),
+        ],
+      ],
+      child: TabBarView(
+        controller: _tabs,
+        children: [
+          targets.isEmpty
+              ? EmptyState(
+                  icon: Icons.shield_outlined,
+                  title: '尚未配置封禁目标',
+                  hint: '可新增 IP（支持多行）、导入导出规则，或粘贴现网 firewall.user 规则。',
+                  action: OutlinedButton.icon(
+                    onPressed: () => c.importKnownTargets(),
+                    icon: const Icon(Icons.history, size: 16),
+                    label: const Text('导入已核查目标'),
+                  ),
+                )
+              : SingleChildScrollView(
+                  child: _TargetTable(controller: c),
+                ),
+          c.domains.isEmpty
+              ? EmptyState(
+                  icon: Icons.language_outlined,
+                  title: '尚未配置域名拦截',
+                  hint: '基于 iptables -m string：DNS / HTTP / HTTPS 均可拦父域及其子域（如 baidu.com → www.baidu.com）。',
+                  action: OutlinedButton.icon(
+                    onPressed: () => host._openAddDomain(context, c),
+                    icon: const Icon(Icons.add, size: 16),
+                    label: const Text('新增域名'),
+                  ),
+                )
+              : SingleChildScrollView(
+                  child: _DomainTable(controller: c),
+                ),
+        ],
+      ),
+    );
+  }
+}
+
+class _HitCell extends StatelessWidget {
+  const _HitCell({required this.packets});
+
+  final int packets;
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = SemanticColors.muted(context);
+    final hot = packets > 0;
+    return Text(
+      '$packets',
+      style: TextStyle(
+        fontFamily: 'Menlo',
+        fontSize: 12.5,
+        fontWeight: hot ? FontWeight.w700 : FontWeight.w500,
+        color: hot ? SemanticColors.danger(context) : muted,
+      ),
+    );
+  }
+}
+
+class _StatCard extends StatelessWidget {
+  const _StatCard({
+    required this.label,
+    required this.value,
+    required this.unit,
+    required this.icon,
+    required this.color,
+  });
+
+  final String label;
+  final String value;
+  final String unit;
+  final IconData icon;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = SemanticColors.muted(context);
+    return Expanded(
+      child: Card(
+        clipBehavior: Clip.antiAlias,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            border: Border(left: BorderSide(color: color.withValues(alpha: 0.85), width: 3)),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(icon, size: 13, color: color),
+                    const SizedBox(width: 5),
+                    Expanded(
+                      child: Text(
+                        label,
+                        style: TextStyle(fontSize: 11, color: muted, fontWeight: FontWeight.w600),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                RichText(
+                  text: TextSpan(
+                    children: [
+                      TextSpan(
+                        text: value,
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                          color: color,
+                          height: 1,
+                          letterSpacing: -0.4,
+                        ),
+                      ),
+                      TextSpan(text: '  $unit', style: TextStyle(fontSize: 11, color: muted)),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _Hint extends StatelessWidget {
+  const _Hint({required this.icon, required this.text, required this.color});
+
+  final IconData icon;
+  final String text;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(AppTokens.radiusSm),
+        border: Border.all(color: color.withValues(alpha: 0.25)),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, size: 15, color: color),
+          const SizedBox(width: 8),
+          Expanded(child: Text(text, style: TextStyle(fontSize: 12, color: color, height: 1.35))),
+        ],
+      ),
+    );
+  }
+}
+
+class _TargetTable extends StatelessWidget {
+  const _TargetTable({required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = controller;
+    final snap = c.snapshot;
+    final muted = SemanticColors.muted(context);
+
+    // 表格按内容收缩会在右侧留白；强制至少占满父宽度，备注列吃掉多余空间。
+    return StretchWidth(
+      builder: (context, avail) {
+        // IP≈150 + FORWARD/持久化/命中≈220 + 操作≈150 + 边距/间距≈80
+        final noteWidth = flexColumnWidth(avail, reserved: 600, min: 180, max: 1200);
+        return DataTable(
+          headingRowHeight: 34,
+          dataRowMinHeight: 34,
+          dataRowMaxHeight: 40,
+          horizontalMargin: 8,
+          columnSpacing: 22,
+          columns: const [
+            DataColumn(label: Text('IP 地址')),
+            DataColumn(label: Text('备注')),
+            DataColumn(label: Text('FORWARD')),
+            DataColumn(label: Text('持久化')),
+            DataColumn(label: Text('命中')),
+            DataColumn(label: Text('操作')),
+          ],
+          rows: [
+            for (final t in c.targets)
+              DataRow(
+                key: ValueKey(t.ip),
+                cells: [
+                DataCell(
+                  Row(children: [
+                    Icon(Icons.block,
+                        size: 13,
+                        color: t.enabled ? SemanticColors.danger(context) : muted),
+                    const SizedBox(width: 6),
+                    SelectableText(t.ip,
+                        style: const TextStyle(
+                            fontFamily: 'Menlo', fontSize: 12.5, fontWeight: FontWeight.w600)),
+                  ]),
+                ),
+                DataCell(SizedBox(
+                  width: noteWidth,
+                  child: Text(t.note.isEmpty ? '—' : t.note,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: t.note.isEmpty ? muted : null)),
+                )),
+                DataCell(_mark(snap?.forwardBlocked(t.ip), context)),
+                DataCell(_mark(snap?.persisted(t.ip), context)),
+                DataCell(_HitCell(packets: snap?.hitPackets(t.ip) ?? 0)),
+                DataCell(Row(children: [
+                  IconButton(
+                    style: compactIconButtonStyle,
+                    tooltip: '编辑',
+                    onPressed: c.busy
+                        ? null
+                        : () async {
+                            final r = await showDialog<BlockTarget>(
+                              context: context,
+                              builder: (_) => _TargetEditor(existing: t),
+                            );
+                            if (r != null) await c.updateTarget(t, r);
+                          },
+                    icon: const Icon(Icons.edit_outlined, size: 16),
+                  ),
+                  IconButton(
+                    style: compactIconButtonStyle,
+                    tooltip: '应用封禁',
+                    onPressed: c.busy ? null : () => c.applyTarget(t),
+                    icon: const Icon(Icons.shield_outlined, size: 16),
+                  ),
+                  IconButton(
+                    style: compactIconButtonStyle,
+                    tooltip: '解除封禁',
+                    onPressed: c.busy ? null : () => c.unblockTarget(t),
+                    icon: const Icon(Icons.lock_open_outlined, size: 16),
+                  ),
+                  IconButton(
+                    style: compactIconButtonStyle,
+                    tooltip: '从列表移除',
+                    onPressed: c.busy ? null : () => c.removeFromList(t),
+                    icon: const Icon(Icons.delete_outline, size: 16),
+                  ),
+                ])),
+              ]),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _mark(bool? state, BuildContext ctx) {
+    if (state == null) {
+      return Text('—', style: TextStyle(fontSize: 12, color: SemanticColors.muted(ctx)));
+    }
+    return StatusPill(
+      label: state ? 'DROP' : '缺失',
+      dense: true,
+      color: state ? SemanticColors.ok(ctx) : SemanticColors.warn(ctx),
+    );
+  }
+}
+
+class _AddTargetsResult {
+  const _AddTargetsResult({
+    required this.targets,
+    required this.invalidCount,
+    required this.duplicateCount,
+    required this.existingCount,
+  });
+
+  final List<BlockTarget> targets;
+  final int invalidCount;
+  final int duplicateCount;
+  final int existingCount;
+}
+
+/// 统一新增：可填 1 个 IP，也可多行批量粘贴。
+class _AddTargetsDialog extends StatefulWidget {
+  const _AddTargetsDialog({required this.existingIps});
+
+  final Set<String> existingIps;
+
+  @override
+  State<_AddTargetsDialog> createState() => _AddTargetsDialogState();
+}
+
+class _AddTargetsDialogState extends State<_AddTargetsDialog> {
+  late final TextEditingController _text;
+  late final TextEditingController _note;
+  String? _preview;
+
+  @override
+  void initState() {
+    super.initState();
+    _text = TextEditingController();
+    _note = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    _text.dispose();
+    _note.dispose();
+    super.dispose();
+  }
+
+  bool _isIpv4(String v) {
+    final parts = v.trim().split('.');
+    if (parts.length != 4) return false;
+    for (final p in parts) {
+      final n = int.tryParse(p);
+      if (n == null || n < 0 || n > 255) return false;
+    }
+    return true;
+  }
+
+  _AddTargetsResult _parse() {
+    final note = _note.text.trim();
+    final existing = widget.existingIps;
+    final seen = <String>{};
+    final targets = <BlockTarget>[];
+    var invalid = 0;
+    var dupInPaste = 0;
+    var already = 0;
+
+    for (final raw in _text.text.split(RegExp(r'\r?\n'))) {
+      var line = raw.trim();
+      if (line.isEmpty) continue;
+      // 允许 "IP 备注" / "IP,备注" / "IP#备注"，只取第一个 token 当 IP
+      line = line.split(RegExp(r'[\s,#;]+')).first.trim();
+      if (line.isEmpty) continue;
+      if (!_isIpv4(line)) {
+        invalid++;
+        continue;
+      }
+      if (seen.contains(line)) {
+        dupInPaste++;
+        continue;
+      }
+      seen.add(line);
+      if (existing.contains(line)) {
+        already++;
+        continue;
+      }
+      targets.add(BlockTarget(ip: line, note: note));
+    }
+    return _AddTargetsResult(
+      targets: targets,
+      invalidCount: invalid,
+      duplicateCount: dupInPaste,
+      existingCount: already,
+    );
+  }
+
+  void _refreshPreview() {
+    final r = _parse();
+    setState(() {
+      _preview =
+          '可新增 ${r.targets.length} 条 · 无效 ${r.invalidCount} · 粘贴内重复 ${r.duplicateCount} · 已存在 ${r.existingCount}';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = SemanticColors.muted(context);
+    return AlertDialog(
+      title: const Text('新增'),
+      content: SizedBox(
+        width: 560,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '填写一个或多个 IPv4：每行一个。空行忽略；重复与已在列表中的 IP 会自动跳过。',
+              style: TextStyle(fontSize: 12.5, color: muted, height: 1.4),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _text,
+              maxLines: 10,
+              autofocus: true,
+              onChanged: (_) => _refreshPreview(),
+              style: const TextStyle(fontFamily: 'Menlo', fontSize: 12.5, height: 1.45),
+              decoration: const InputDecoration(
+                labelText: 'IP',
+                alignLabelWithHint: true,
+                hintText: '192.168.31.10\n192.168.31.20',
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _note,
+              decoration: const InputDecoration(
+                labelText: '备注（可选）',
+                hintText: '单个或多个 IP 共用此备注',
+              ),
+            ),
+            if (_preview != null) ...[
+              const SizedBox(height: 10),
+              Text(_preview!, style: TextStyle(fontSize: 12, color: muted)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(
+          onPressed: () {
+            final r = _parse();
+            if (r.targets.isEmpty) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    r.invalidCount > 0 || r.duplicateCount > 0 || r.existingCount > 0
+                        ? '没有可新增的有效 IP'
+                        : '请先输入至少一个 IP',
+                  ),
+                ),
+              );
+              return;
+            }
+            Navigator.pop(context, r);
+          },
+          child: const Text('添加'),
+        ),
+      ],
+    );
+  }
+}
+
+class _TargetEditor extends StatefulWidget {
+  const _TargetEditor({required this.existing});
+
+  final BlockTarget existing;
+
+  @override
+  State<_TargetEditor> createState() => _TargetEditorState();
+}
+
+class _TargetEditorState extends State<_TargetEditor> {
+  late final TextEditingController _ip;
+  late final TextEditingController _note;
+
+  @override
+  void initState() {
+    super.initState();
+    _ip = TextEditingController(text: widget.existing.ip);
+    _note = TextEditingController(text: widget.existing.note);
+  }
+
+  @override
+  void dispose() {
+    _ip.dispose();
+    _note.dispose();
+    super.dispose();
+  }
+
+  String? _validateIp(String v) {
+    final parts = v.trim().split('.');
+    if (parts.length != 4) return '请输入合法的 IPv4 地址';
+    for (final p in parts) {
+      final n = int.tryParse(p);
+      if (n == null || n < 0 || n > 255) return '请输入合法的 IPv4 地址';
+    }
+    return null;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('编辑封禁目标'),
+      content: SizedBox(
+        width: 480,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _ip,
+              enabled: false,
+              decoration: const InputDecoration(labelText: 'IP 地址', hintText: '192.168.31.165'),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _note,
+              decoration: const InputDecoration(
+                labelText: '备注',
+                hintText: '例如：LAN 疑似目标设备 / eth1 WAN 侧残留 ARP',
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(
+          onPressed: () {
+            final err = _validateIp(_ip.text);
+            if (err != null) {
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+              return;
+            }
+            Navigator.pop(
+              context,
+              BlockTarget(
+                ip: _ip.text.trim(),
+                note: _note.text.trim(),
+                mac: '',
+                blockInput: false,
+                enabled: widget.existing.enabled,
+                createdAt: widget.existing.createdAt,
+              ),
+            );
+          },
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+class _DomainTable extends StatelessWidget {
+  const _DomainTable({required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = controller;
+    final snap = c.snapshot;
+    final muted = SemanticColors.muted(context);
+
+    return StretchWidth(
+      builder: (context, avail) {
+        final noteWidth = flexColumnWidth(avail, reserved: 640, min: 120, max: 800);
+        return DataTable(
+          headingRowHeight: 34,
+          dataRowMinHeight: 34,
+          dataRowMaxHeight: 44,
+          horizontalMargin: 8,
+          columnSpacing: 18,
+          columns: const [
+            DataColumn(label: Text('域名')),
+            DataColumn(label: Text('备注')),
+            DataColumn(label: Text('通道')),
+            DataColumn(label: Text('运行时')),
+            DataColumn(label: Text('持久化')),
+            DataColumn(label: Text('命中')),
+            DataColumn(label: Text('操作')),
+          ],
+          rows: [
+            for (final t in c.domains)
+              DataRow(
+                key: ValueKey(t.domain),
+                cells: [
+                  DataCell(
+                    Row(children: [
+                      Icon(Icons.language_outlined,
+                          size: 13,
+                          color: t.enabled ? SemanticColors.danger(context) : muted),
+                      const SizedBox(width: 6),
+                      SelectableText(t.domain,
+                          style: const TextStyle(
+                              fontFamily: 'Menlo', fontSize: 12.5, fontWeight: FontWeight.w600)),
+                    ]),
+                  ),
+                  DataCell(SizedBox(
+                    width: noteWidth,
+                    child: Text(t.note.isEmpty ? '—' : t.note,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: t.note.isEmpty ? muted : null)),
+                  )),
+                  DataCell(_channelChips(context, t)),
+                  DataCell(_domainMark(
+                    snap == null ? null : DomainStringRules.fullyLive(snap, t),
+                    context,
+                  )),
+                  DataCell(_domainMark(
+                    snap == null ? null : DomainStringRules.fullyPersisted(snap, t),
+                    context,
+                  )),
+                  DataCell(_HitCell(
+                    packets: snap == null ? 0 : DomainStringRules.hitPackets(snap, t),
+                  )),
+                  DataCell(Row(children: [
+                    IconButton(
+                      style: compactIconButtonStyle,
+                      tooltip: '编辑',
+                      onPressed: c.busy
+                          ? null
+                          : () async {
+                              final r = await showDialog<DomainBlock>(
+                                context: context,
+                                builder: (_) => _DomainEditor(existing: t),
+                              );
+                              if (r != null) await c.updateDomain(t, r);
+                            },
+                      icon: const Icon(Icons.edit_outlined, size: 16),
+                    ),
+                    IconButton(
+                      style: compactIconButtonStyle,
+                      tooltip: '应用拦截',
+                      onPressed: c.busy ? null : () => c.applyDomain(t),
+                      icon: const Icon(Icons.shield_outlined, size: 16),
+                    ),
+                    IconButton(
+                      style: compactIconButtonStyle,
+                      tooltip: '解除拦截',
+                      onPressed: c.busy ? null : () => c.unblockDomain(t),
+                      icon: const Icon(Icons.lock_open_outlined, size: 16),
+                    ),
+                    IconButton(
+                      style: compactIconButtonStyle,
+                      tooltip: '从列表移除',
+                      onPressed: c.busy ? null : () => c.removeDomain(t),
+                      icon: const Icon(Icons.delete_outline, size: 16),
+                    ),
+                  ])),
+                ],
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _channelChips(BuildContext context, DomainBlock t) {
+    final muted = SemanticColors.muted(context);
+    final on = SemanticColors.info(context);
+    Widget chip(String label, bool enabled) => Padding(
+          padding: const EdgeInsets.only(right: 4),
+          child: Text(
+            label,
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              color: enabled ? on : muted.withValues(alpha: 0.55),
+            ),
+          ),
+        );
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        chip('DNS', t.blockDns),
+        chip('HTTP', t.blockHttp),
+        chip('HTTPS', t.blockHttps),
+      ],
+    );
+  }
+
+  Widget _domainMark(bool? state, BuildContext ctx) {
+    if (state == null) {
+      return Text('—', style: TextStyle(fontSize: 12, color: SemanticColors.muted(ctx)));
+    }
+    return StatusPill(
+      label: state ? '生效' : '缺失',
+      dense: true,
+      color: state ? SemanticColors.ok(ctx) : SemanticColors.warn(ctx),
+    );
+  }
+}
+
+class _AddDomainsResult {
+  const _AddDomainsResult({
+    required this.targets,
+    required this.invalidCount,
+    required this.duplicateCount,
+    required this.existingCount,
+  });
+
+  final List<DomainBlock> targets;
+  final int invalidCount;
+  final int duplicateCount;
+  final int existingCount;
+}
+
+class _AddDomainsDialog extends StatefulWidget {
+  const _AddDomainsDialog({required this.existingDomains});
+
+  final Set<String> existingDomains;
+
+  @override
+  State<_AddDomainsDialog> createState() => _AddDomainsDialogState();
+}
+
+class _AddDomainsDialogState extends State<_AddDomainsDialog> {
+  late final TextEditingController _text;
+  late final TextEditingController _note;
+  bool _dns = true;
+  bool _http = true;
+  bool _https = true;
+  String? _preview;
+
+  @override
+  void initState() {
+    super.initState();
+    _text = TextEditingController();
+    _note = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    _text.dispose();
+    _note.dispose();
+    super.dispose();
+  }
+
+  _AddDomainsResult _parse() {
+    final note = _note.text.trim();
+    final existing = widget.existingDomains;
+    final seen = <String>{};
+    final targets = <DomainBlock>[];
+    var invalid = 0;
+    var dupInPaste = 0;
+    var already = 0;
+
+    for (final raw in _text.text.split(RegExp(r'\r?\n'))) {
+      var line = raw.trim();
+      if (line.isEmpty) continue;
+      line = line.split(RegExp(r'[\s,#;]+')).first.trim();
+      if (line.isEmpty) continue;
+      final name = DomainStringRules.normalize(line);
+      if (!DomainStringRules.isValidDomain(name)) {
+        invalid++;
+        continue;
+      }
+      if (seen.contains(name)) {
+        dupInPaste++;
+        continue;
+      }
+      seen.add(name);
+      if (existing.contains(name)) {
+        already++;
+        continue;
+      }
+      targets.add(DomainBlock(
+        domain: name,
+        note: note,
+        blockDns: _dns,
+        blockHttp: _http,
+        blockHttps: _https,
+      ));
+    }
+    return _AddDomainsResult(
+      targets: targets,
+      invalidCount: invalid,
+      duplicateCount: dupInPaste,
+      existingCount: already,
+    );
+  }
+
+  void _refreshPreview() {
+    final r = _parse();
+    setState(() {
+      _preview =
+          '可新增 ${r.targets.length} 条 · 无效 ${r.invalidCount} · 粘贴内重复 ${r.duplicateCount} · 已存在 ${r.existingCount}';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = SemanticColors.muted(context);
+    return AlertDialog(
+      title: const Text('新增域名拦截'),
+      content: SizedBox(
+        width: 560,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '填写一个或多个域名：每行一个。支持粘贴 https://a.com/path，会自动规范化。',
+              style: TextStyle(fontSize: 12.5, color: muted, height: 1.4),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _text,
+              maxLines: 8,
+              autofocus: true,
+              onChanged: (_) => _refreshPreview(),
+              style: const TextStyle(fontFamily: 'Menlo', fontSize: 12.5, height: 1.45),
+              decoration: const InputDecoration(
+                labelText: '域名',
+                alignLabelWithHint: true,
+                hintText: 'example.com\ncdn.example.org',
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _note,
+              decoration: const InputDecoration(
+                labelText: '备注（可选）',
+                hintText: '单个或多个域名共用此备注',
+              ),
+            ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 4,
+              children: [
+                FilterChip(
+                  label: const Text('DNS'),
+                  selected: _dns,
+                  onSelected: (v) => setState(() => _dns = v),
+                ),
+                FilterChip(
+                  label: const Text('HTTP Host'),
+                  selected: _http,
+                  onSelected: (v) => setState(() => _http = v),
+                ),
+                FilterChip(
+                  label: const Text('HTTPS SNI'),
+                  selected: _https,
+                  onSelected: (v) => setState(() => _https = v),
+                ),
+              ],
+            ),
+            if (!_dns && !_http && !_https)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text('至少勾选一个通道', style: TextStyle(fontSize: 12, color: SemanticColors.danger(context))),
+              ),
+            if (_preview != null) ...[
+              const SizedBox(height: 10),
+              Text(_preview!, style: TextStyle(fontSize: 12, color: muted)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(
+          onPressed: () {
+            if (!_dns && !_http && !_https) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('请至少勾选 DNS / HTTP / HTTPS 之一')),
+              );
+              return;
+            }
+            final r = _parse();
+            if (r.targets.isEmpty) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    r.invalidCount > 0 || r.duplicateCount > 0 || r.existingCount > 0
+                        ? '没有可新增的有效域名'
+                        : '请先输入至少一个域名',
+                  ),
+                ),
+              );
+              return;
+            }
+            Navigator.pop(context, r);
+          },
+          child: const Text('添加'),
+        ),
+      ],
+    );
+  }
+}
+
+class _DomainEditor extends StatefulWidget {
+  const _DomainEditor({required this.existing});
+
+  final DomainBlock existing;
+
+  @override
+  State<_DomainEditor> createState() => _DomainEditorState();
+}
+
+class _DomainEditorState extends State<_DomainEditor> {
+  late final TextEditingController _domain;
+  late final TextEditingController _note;
+  late bool _dns;
+  late bool _http;
+  late bool _https;
+
+  @override
+  void initState() {
+    super.initState();
+    _domain = TextEditingController(text: widget.existing.domain);
+    _note = TextEditingController(text: widget.existing.note);
+    _dns = widget.existing.blockDns;
+    _http = widget.existing.blockHttp;
+    _https = widget.existing.blockHttps;
+  }
+
+  @override
+  void dispose() {
+    _domain.dispose();
+    _note.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('编辑域名拦截'),
+      content: SizedBox(
+        width: 480,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            TextField(
+              controller: _domain,
+              enabled: false,
+              decoration: const InputDecoration(labelText: '域名'),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _note,
+              decoration: const InputDecoration(
+                labelText: '备注',
+                hintText: '例如：广告域名 / 追踪域名',
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 4,
+              children: [
+                FilterChip(
+                  label: const Text('DNS'),
+                  selected: _dns,
+                  onSelected: (v) => setState(() => _dns = v),
+                ),
+                FilterChip(
+                  label: const Text('HTTP Host'),
+                  selected: _http,
+                  onSelected: (v) => setState(() => _http = v),
+                ),
+                FilterChip(
+                  label: const Text('HTTPS SNI'),
+                  selected: _https,
+                  onSelected: (v) => setState(() => _https = v),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+        FilledButton(
+          onPressed: () {
+            if (!_dns && !_http && !_https) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('请至少勾选一个通道')),
+              );
+              return;
+            }
+            final name = DomainStringRules.normalize(_domain.text);
+            if (!DomainStringRules.isValidDomain(name)) {
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('域名不合法')),
+              );
+              return;
+            }
+            Navigator.pop(
+              context,
+              DomainBlock(
+                domain: name,
+                note: _note.text.trim(),
+                enabled: widget.existing.enabled,
+                blockDns: _dns,
+                blockHttp: _http,
+                blockHttps: _https,
+                createdAt: widget.existing.createdAt,
+              ),
+            );
+          },
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}

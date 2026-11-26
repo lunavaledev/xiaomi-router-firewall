@@ -1,0 +1,988 @@
+/// 应用全局状态（ChangeNotifier），协调 UI 与防火墙业务层。
+library;
+
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../core/network_probe.dart';
+import '../core/remote_session.dart';
+import '../models/models.dart';
+import '../services/domain_string_rules.dart';
+import '../services/firewall_service.dart';
+import '../services/hit_monitor.dart';
+import '../services/state_store.dart';
+import '../services/system_notifier.dart';
+
+/// UI 切片通知源：只 bump 关心该切片的子树，避免 1s 刷新整树闪烁。
+class UiTick extends ChangeNotifier {
+  void bump() => notifyListeners();
+}
+
+class AppController extends ChangeNotifier {
+  AppController(this._store);
+
+  final StateStore _store;
+
+  /// 连接 / 健康 / busy / 错误 / profile。
+  final UiTick sessionTick = UiTick();
+
+  /// 防火墙快照（规则、命中计数、型号等）。
+  final UiTick snapshotTick = UiTick();
+
+  /// 本地封禁目标列表增删改。
+  final UiTick targetsTick = UiTick();
+
+  /// 运行日志。
+  final UiTick logTick = UiTick();
+
+  // ---- 配置
+  ConnectionProfile profile = ConnectionProfile(
+    host: '192.168.31.1',
+    port: 22,
+    username: 'root',
+    password: '',
+    transport: Transport.ssh,
+  );
+
+  List<BlockTarget> targets = [];
+  List<DomainBlock> domains = [];
+  final List<String> logs = [];
+
+  // ---- 会话
+  RemoteSession? _session;
+  FirewallService? _fw;
+  Snapshot? snapshot;
+  OperationReport? lastReport;
+  bool busy = false;
+  String? statusMessage;
+  String? lastError;
+
+  /// 后台快照同步中（不占用 busy，不冻结按钮）。
+  bool syncing = false;
+
+  /// 轻量健康检查状态。
+  HealthState health = HealthState.unknown;
+  DateTime? lastHealthAt;
+  DateTime? lastAutoRefreshAt;
+  String? healthDetail;
+  int healthFailStreak = 0;
+
+  /// 自动刷新周期（始终开启）。
+  Duration autoRefreshInterval = const Duration(seconds: 1);
+
+  Timer? _autoRefreshTimer;
+  Timer? _logNotifyTimer;
+  bool _refreshInFlight = false;
+  bool _reconnectInFlight = false;
+  bool _logNotifyPending = false;
+
+  /// 上一份快照内容指纹：规则/计数未变则跳过 UI notify。
+  String? _lastSnapshotFp;
+
+  /// 轻量刷新计数：每 N 次夹一次全量快照，刷新型号/ARP/接口。
+  int _lightRefreshStreak = 0;
+  static const int _fullRefreshEvery = 30;
+
+  /// 命中增量 → 系统通知（同 IP 30s 节流）。
+  final HitMonitor _hitMonitor = HitMonitor();
+  final SystemNotifier _notifier = SystemNotifier();
+
+  /// busy 期间积压的自动下发请求（合并为一次）。
+  bool _pendingSync = false;
+  final List<BlockTarget> _pendingRemoved = [];
+  final List<DomainBlock> _pendingRemovedDomains = [];
+  String _pendingReason = '列表已更新';
+
+  bool get connected => _session?.isConnected ?? false;
+
+  String get healthLabel {
+    switch (health) {
+      case HealthState.unknown:
+        return connected ? '待检查' : '未连接';
+      case HealthState.healthy:
+        return '健康';
+      case HealthState.degraded:
+        return '不稳定';
+      case HealthState.down:
+        return '断线';
+    }
+  }
+
+  // ------------------------------------------------------------------ 初始化
+
+  Future<void> init() async {
+    final state = await _store.load();
+    if (state.profiles.isNotEmpty) profile = state.profiles.first;
+    targets = state.targets;
+    domains = state.domains;
+    if (targets.isEmpty) {
+      targets = FirewallService.knownVerifiedTargets();
+      await persist();
+    }
+    // 有保存凭据则启动自动连接；否则仅探测网关
+    if (profile.password.trim().isNotEmpty && profile.host.trim().isNotEmpty) {
+      unawaited(_bootstrapConnect());
+    } else if (profile.autoDetectGateway) {
+      unawaited(refreshGateway(silent: true));
+    }
+    // 提前申请通知权限，避免首次命中时才弹系统对话框
+    unawaited(_notifier.ensurePermission());
+    _emitSession();
+    _emitTargets();
+  }
+
+  void _emitSession() => sessionTick.bump();
+  void _emitSnapshot() => snapshotTick.bump();
+  void _emitTargets() => targetsTick.bump();
+  void _emitLogs() => logTick.bump();
+
+  /// 业务写操作后同时刷新会话态与快照相关 UI。
+  void _emitSessionAndSnapshot() {
+    _emitSession();
+    _emitSnapshot();
+  }
+
+  /// 启动后：可选探测网关 → 自动 SSH/Telnet 登录。
+  Future<void> _bootstrapConnect() async {
+    try {
+      if (profile.autoDetectGateway) {
+        await refreshGateway(silent: true);
+      }
+      if (profile.password.trim().isEmpty || profile.host.trim().isEmpty) return;
+      log('[NET] 启动自动连接 ${profile.transport.label} ${profile.host}:${profile.port}');
+      await connect();
+    } catch (e) {
+      log('[NET] 启动自动连接失败：$e');
+    }
+  }
+
+  Future<void> persist() =>
+      _store.save(AppState(profiles: [profile], targets: targets, domains: domains));
+
+  void log(String line) {
+    final stamp = DateTime.now().toIso8601String().substring(11, 19);
+    logs.add('[$stamp] $line');
+    if (logs.length > 3000) logs.removeRange(0, logs.length - 3000);
+    // 仅通知日志切片，不触发侧栏/封禁表/规则表重建
+    _scheduleLogNotify();
+  }
+
+  void clearLogs() {
+    logs.clear();
+    _emitLogs();
+  }
+
+  void _scheduleLogNotify() {
+    if (_logNotifyTimer != null) {
+      _logNotifyPending = true;
+      return;
+    }
+    _emitLogs();
+    _logNotifyTimer = Timer(const Duration(milliseconds: 250), () {
+      _logNotifyTimer = null;
+      if (_logNotifyPending) {
+        _logNotifyPending = false;
+        _emitLogs();
+      }
+    });
+  }
+
+  /// 把远程快照绑定到当前 profile；[prev] 用于轻量刷新时保留静态字段。
+  Snapshot _bindSnapshot(Snapshot raw, {Snapshot? prev}) {
+    final base = prev;
+    return raw.copyWith(
+      host: profile.host,
+      transport: profile.transport,
+      kernel: raw.kernel.isNotEmpty ? raw.kernel : (base?.kernel ?? ''),
+      model: raw.model.isNotEmpty ? raw.model : (base?.model ?? ''),
+      firewallUser: raw.firewallUser.isNotEmpty
+          ? raw.firewallUser
+          : (base?.firewallUser ?? ''),
+      arpTable: raw.arpTable.isNotEmpty ? raw.arpTable : (base?.arpTable ?? ''),
+      interfaces:
+          raw.interfaces.isNotEmpty ? raw.interfaces : (base?.interfaces ?? ''),
+      uptimeSeconds:
+          raw.uptimeSeconds > 0 ? raw.uptimeSeconds : (base?.uptimeSeconds ?? 0),
+    );
+  }
+
+  /// 健康详情优先展示开机时长；不可用时回退为 [fallback]。
+  String _uptimeDetail(Snapshot? snap, {String fallback = '已连接'}) {
+    final sec = snap?.uptimeSeconds ?? 0;
+    return sec > 0 ? formatUptime(sec) : fallback;
+  }
+
+  // ------------------------------------------------------------------ 网关
+
+  Future<String?> refreshGateway({bool silent = false}) async {
+    if (!silent) setBusy(true, '正在探测默认网关…');
+    final gw = await NetworkProbe.locateRouter(extras: [profile.host]);
+    if (gw != null) {
+      profile.host = gw;
+      if (!silent) log('[NET] 自动探测到网关：$gw');
+    } else if (!silent) {
+      log('[NET] 未能探测到网关，请手动填写路由器地址。');
+    }
+    if (!silent) setBusy(false);
+    _emitSession();
+    return gw;
+  }
+
+  Future<List<String>> scanSubnet() async {
+    setBusy(true, '正在扫描同网段 SSH/Telnet 端口…');
+    final hosts = await NetworkProbe.scanSubnet();
+    log('[NET] 扫描完成，发现 ${hosts.length} 个候选：${hosts.join(", ")}');
+    setBusy(false);
+    return hosts;
+  }
+
+  // ------------------------------------------------------------------ 连接
+
+  Future<bool> connect() async {
+    setBusy(true, '正在连接 ${profile.transport.label} ${profile.host}:${profile.port} …');
+    lastError = null;
+    try {
+      _stopMonitors();
+      // 等在途刷新/健康检查结束，再换会话
+      for (var i = 0; i < 50 && _refreshInFlight; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      await _session?.close();
+      final s = createSession(
+        profile,
+        log: log,
+        onFingerprint: (fp) {
+          profile.hostFingerprint = fp;
+          unawaited(persist());
+        },
+      );
+      await s.connect();
+      _session = s;
+      _fw = FirewallService(s);
+      final snap = await _fw!.snapshot();
+      snapshot = _bindSnapshot(snap);
+      _lastSnapshotFp = _snapshotFingerprint(snapshot!);
+      _lightRefreshStreak = 0;
+      _primeHitBaseline(snapshot!);
+      health = HealthState.healthy;
+      healthDetail = _uptimeDetail(snapshot);
+      lastHealthAt = DateTime.now();
+      healthFailStreak = 0;
+      _startMonitors();
+      log('[OK] 已连接并读取防火墙状态，共 ${snap.rules.length} 条规则。');
+      _emitSnapshot();
+      return true;
+    } catch (e) {
+      lastError = '$e';
+      health = HealthState.down;
+      healthDetail = '$e';
+      log('[ERR] $e');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  Future<void> disconnect() async {
+    _stopMonitors();
+    await _session?.close();
+    _session = null;
+    _fw = null;
+    snapshot = null;
+    _lastSnapshotFp = null;
+    _hitMonitor.reset();
+    health = HealthState.unknown;
+    healthDetail = null;
+    healthFailStreak = 0;
+    syncing = false;
+    _emitSessionAndSnapshot();
+  }
+
+  Future<bool> ensureConnected() async => connected || await connect();
+
+  // ------------------------------------------------------------------ 自动刷新 / 健康
+
+  /// 清空 filter 表全部链的包/字节计数（iptables -Z）。
+  Future<void> clearCounters() async {
+    if (!await ensureConnected()) return;
+    setBusy(true, '正在清空计数…');
+    try {
+      final r = await _session!.run('iptables -Z && echo ZERO_OK');
+      log(r.combined.contains('ZERO_OK') ? '[OK] 已清空 iptables 计数' : '[WARN] 清空计数未确认成功：${r.combined}');
+      // 计数归零：重建基线，避免下一轮误报「新增命中」
+      _hitMonitor.reset();
+      await refreshSnapshot(silent: true, force: true);
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] $e');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /// 列表变更后自动下发到路由器。
+  /// [removed] 需从现网卸下的旧目标（IP 变更、从列表移除、禁用）。
+  /// busy 时不丢弃：合并入队，空闲后再下发。
+  Future<void> _syncAfterListChange({
+    List<BlockTarget> removed = const [],
+    List<DomainBlock> removedDomains = const [],
+    String reason = '列表已更新',
+  }) async {
+    if (busy) {
+      _pendingSync = true;
+      for (final t in removed) {
+        if (!_pendingRemoved.any((e) => e.ip == t.ip)) _pendingRemoved.add(t);
+      }
+      for (final d in removedDomains) {
+        final name = DomainStringRules.normalize(d.domain);
+        if (!_pendingRemovedDomains.any((e) => DomainStringRules.normalize(e.domain) == name)) {
+          _pendingRemovedDomains.add(d);
+        }
+      }
+      _pendingReason = reason;
+      log('[AUTO] 有操作进行中，已排队：$reason');
+      return;
+    }
+    await _runPendingOrImmediate(
+      removed: removed,
+      removedDomains: removedDomains,
+      reason: reason,
+    );
+  }
+
+  Future<void> _flushPendingSync() async {
+    if (!_pendingSync) {
+      _pendingRemoved.clear();
+      _pendingRemovedDomains.clear();
+      return;
+    }
+    final removed = List<BlockTarget>.from(_pendingRemoved);
+    final removedDomains = List<DomainBlock>.from(_pendingRemovedDomains);
+    final reason = _pendingReason;
+    _pendingSync = false;
+    _pendingRemoved.clear();
+    _pendingRemovedDomains.clear();
+    await _runPendingOrImmediate(
+      removed: removed,
+      removedDomains: removedDomains,
+      reason: '排队：$reason',
+    );
+  }
+
+  Future<void> _runPendingOrImmediate({
+    required List<BlockTarget> removed,
+    List<DomainBlock> removedDomains = const [],
+    required String reason,
+  }) async {
+    if (!await ensureConnected()) {
+      log('[AUTO] 未连接，仅保存本地；连接后请手动应用或再次修改');
+      return;
+    }
+    setBusy(true, '正在自动应用：$reason');
+    try {
+      OperationReport? report;
+      if (removed.isNotEmpty || removedDomains.isNotEmpty) {
+        report = await _fw!.removeAll(
+          removed,
+          remaining: targets,
+          removedDomains: removedDomains,
+          remainingDomains: domains,
+        );
+      }
+      final enabled = targets.where((e) => e.enabled).toList();
+      final enabledDomains = domains.where((e) => e.enabled).toList();
+      if (enabled.isNotEmpty || enabledDomains.isNotEmpty || (removed.isEmpty && removedDomains.isEmpty)) {
+        // 把刚删除的目标继续传给 applyAll，防止 firewall reload 把残留行加回
+        report = await _fw!.applyAll(
+          targets,
+          domains: domains,
+          extraStripIps: removed.map((t) => t.ip),
+          extraStripMacs: removed.map((t) => t.mac),
+          extraStripDomains: removedDomains.map((d) => d.domain),
+        );
+      } else if (report != null) {
+        // 仅解封、无启用目标：再同步一次空持久化块
+        report = await _fw!.syncPersistence(targets, domains: domains);
+      }
+      if (report != null) {
+        lastReport = report;
+        snapshot = report.snapshot ?? snapshot;
+        if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
+        log('[AUTO] $reason\n${report.toPlainText()}');
+        _emitSnapshot();
+      }
+    } catch (e) {
+      lastError = '$e';
+      log('[AUTO][ERR] $e');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  void _startMonitors() {
+    _stopMonitors();
+    _autoRefreshTimer = Timer.periodic(autoRefreshInterval, (_) {
+      unawaited(refreshSnapshot(silent: true, force: false));
+    });
+  }
+
+  void _stopMonitors() {
+    _autoRefreshTimer?.cancel();
+    _autoRefreshTimer = null;
+  }
+
+  /// 规则内容指纹（忽略 takenAt）：未变则跳过整树 rebuild。
+  static String _snapshotFingerprint(Snapshot s) {
+    final b = StringBuffer('${s.rules.length}');
+    for (final r in s.rules) {
+      b.write('|${r.chain}:${r.lineNumber}:${r.target}:${r.source}:${r.destination}:${r.packets}:${r.bytes}');
+    }
+    b.write('#${s.firewallUser.hashCode}#${s.arpTable.hashCode}#${s.interfaces.hashCode}#${s.kernel.hashCode}#${s.model.hashCode}');
+    return b.toString();
+  }
+
+  Future<void> _softReconnect() async {
+    if (_reconnectInFlight || busy || syncing || _refreshInFlight) return;
+    _reconnectInFlight = true;
+    try {
+      log('[HEALTH] 正在静默重连…');
+      _stopMonitors();
+      for (var i = 0; i < 50 && _refreshInFlight; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      await _session?.close();
+      final s = createSession(
+        profile,
+        log: log,
+        onFingerprint: (fp) {
+          profile.hostFingerprint = fp;
+          unawaited(persist());
+        },
+      );
+      await s.connect();
+      _session = s;
+      _fw = FirewallService(s);
+      health = HealthState.healthy;
+      healthDetail = _uptimeDetail(snapshot, fallback: '重连成功');
+      healthFailStreak = 0;
+      lastHealthAt = DateTime.now();
+      lastError = null;
+      log('[HEALTH] 重连成功');
+      _startMonitors();
+      unawaited(refreshSnapshot(silent: true, force: true));
+    } catch (e) {
+      health = HealthState.down;
+      healthDetail = '重连失败：$e';
+      lastError = '[HEALTH] 重连失败：$e';
+      log('[HEALTH] 重连失败：$e');
+      _session = null;
+      _fw = null;
+      _lastSnapshotFp = null;
+    } finally {
+      _reconnectInFlight = false;
+      _emitSession();
+    }
+  }
+
+  // ------------------------------------------------------------------ 操作
+
+  /// 刷新防火墙快照。
+  ///
+  /// [silent] 为 true 时不写 busy、不刷日志刷屏；用于自动轮询。
+  /// 不会冻结界面按钮。
+  Future<void> refreshSnapshot({bool silent = false, bool force = true}) async {
+    if (_refreshInFlight) return;
+    // 业务操作 / 重连中跳过自动刷新，避免与命令队列抢占
+    if (silent && !force && (busy || _reconnectInFlight)) return;
+    if (!connected) {
+      if (!silent) {
+        if (!await ensureConnected()) return;
+      } else {
+        return;
+      }
+    }
+    if (_fw == null) return;
+
+    _refreshInFlight = true;
+    syncing = true;
+    var healthChanged = false;
+    var needReconnect = false;
+    try {
+      // 自动刷新默认走轻量快照；每 N 次夹一次全量，避免型号/ARP 长期过期
+      final useLight = silent && !force && snapshot != null &&
+          _lightRefreshStreak < _fullRefreshEvery;
+      final s = await _fw!.snapshot(light: useLight, silent: silent);
+      if (useLight) {
+        _lightRefreshStreak += 1;
+      } else {
+        _lightRefreshStreak = 0;
+      }
+      snapshot = _bindSnapshot(s, prev: snapshot);
+      lastAutoRefreshAt = DateTime.now();
+
+      // 刷新成功即视为会话健康；详情改为开机时长（不再显示「会话已建立」）
+      final nextDetail = _uptimeDetail(snapshot);
+      if (health != HealthState.healthy || healthFailStreak != 0) {
+        health = HealthState.healthy;
+        healthFailStreak = 0;
+        healthDetail = nextDetail;
+        healthChanged = true;
+      } else if (healthDetail != nextDetail) {
+        healthDetail = nextDetail;
+        healthChanged = true;
+      }
+      lastHealthAt = DateTime.now();
+      if (lastError != null && lastError!.startsWith('[HEALTH]')) {
+        lastError = null;
+        healthChanged = true;
+      }
+
+      final fp = _snapshotFingerprint(snapshot!);
+      final contentChanged = fp != _lastSnapshotFp;
+      _lastSnapshotFp = fp;
+
+      if (!silent) log('[OK] 快照已更新（${s.rules.length} 条规则）。');
+
+      // 命中增量 → 系统通知（后台隐藏窗口时也能提醒）
+      if (contentChanged) unawaited(_emitHitNotifications(snapshot!));
+
+      // 按切片通知：计数变化只打 snapshot；健康变化只打 session
+      if (contentChanged) _emitSnapshot();
+      if (healthChanged) _emitSession();
+      // 手动刷新且内容未变时也给一次 snapshot，让 takenAt 文案有反馈
+      if (!silent && !contentChanged) _emitSnapshot();
+    } catch (e) {
+      if (!silent) {
+        lastError = '$e';
+        log('[ERR] $e');
+      } else {
+        log('[SYNC] 自动刷新失败：$e');
+      }
+      // 连续刷新失败 → 降级 / 静默重连（等本轮 finally 释放锁后再重连）
+      healthFailStreak += 1;
+      lastHealthAt = DateTime.now();
+      healthDetail = '$e';
+      if (healthFailStreak >= 2) {
+        health = HealthState.down;
+        lastError = '[HEALTH] $e';
+        if (healthFailStreak == 2) log('[HEALTH] 连续刷新失败，尝试重连：$e');
+        needReconnect = true;
+      } else {
+        health = HealthState.degraded;
+      }
+      _emitSession();
+    } finally {
+      _refreshInFlight = false;
+      syncing = false;
+      if (needReconnect) unawaited(_softReconnect());
+    }
+  }
+
+  Future<void> applyTarget(BlockTarget t) async {
+    if (!await ensureConnected()) return;
+    setBusy(true, '正在封禁 ${t.ip} …');
+    try {
+      // 解封后 enabled=false，点「应用封禁」应重新启用该目标。
+      if (!t.enabled) {
+        t.enabled = true;
+        await persist();
+      }
+      // 单条应用仍走全量幂等写入，保证 /etc/firewall.user 与列表一致。
+      final report = await _fw!.applyAll(targets, domains: domains);
+      lastReport = report;
+      snapshot = report.snapshot ?? snapshot;
+      if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
+      log(report.toPlainText());
+      _emitSnapshot();
+      _emitTargets();
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] $e');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  Future<void> unblockTarget(BlockTarget t) async {
+    if (!await ensureConnected()) return;
+    setBusy(true, '正在解封 ${t.ip} …');
+    try {
+      final remaining = targets.where((e) => e.ip != t.ip).toList();
+      final report = await _fw!.removeAll(
+        [t],
+        remaining: remaining,
+        remainingDomains: domains,
+      );
+      lastReport = report;
+      snapshot = report.snapshot ?? snapshot;
+      if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
+      t.enabled = false;
+      await persist();
+      log(report.toPlainText());
+      _emitSnapshot();
+      _emitTargets();
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] $e');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  Future<void> applyDomain(DomainBlock t) async {
+    if (!await ensureConnected()) return;
+    setBusy(true, '正在封禁域名 ${t.domain} …');
+    try {
+      if (!t.enabled) {
+        t.enabled = true;
+        await persist();
+      }
+      final report = await _fw!.applyAll(targets, domains: domains);
+      lastReport = report;
+      snapshot = report.snapshot ?? snapshot;
+      if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
+      log(report.toPlainText());
+      _emitSnapshot();
+      _emitTargets();
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] $e');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  Future<void> unblockDomain(DomainBlock t) async {
+    if (!await ensureConnected()) return;
+    setBusy(true, '正在解封域名 ${t.domain} …');
+    try {
+      final remainingDomains =
+          domains.where((e) => DomainStringRules.normalize(e.domain) != DomainStringRules.normalize(t.domain)).toList();
+      final report = await _fw!.removeAll(
+        const [],
+        remaining: targets,
+        removedDomains: [t],
+        remainingDomains: remainingDomains,
+      );
+      lastReport = report;
+      snapshot = report.snapshot ?? snapshot;
+      if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
+      t.enabled = false;
+      await persist();
+      log(report.toPlainText());
+      _emitSnapshot();
+      _emitTargets();
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] $e');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  Future<void> resyncPersistence() async {
+    if (!await ensureConnected()) return;
+    setBusy(true, '正在写入 /etc/firewall.user …');
+    try {
+      final r = await _fw!.syncPersistence(targets, domains: domains);
+      lastReport = r;
+      log(r.toPlainText());
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] $e');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  Future<void> reloadFirewall() async {
+    if (!await ensureConnected()) return;
+    setBusy(true, '正在重启防火墙并校验…');
+    try {
+      final r = await _fw!.reloadFirewall();
+      lastReport = r;
+      snapshot = r.snapshot ?? snapshot;
+      if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
+      log(r.toPlainText());
+      _emitSnapshot();
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] $e');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // ------------------------------------------------------------------ 列表维护
+
+  Future<void> addTarget(BlockTarget t) async {
+    if (targets.any((e) => e.ip == t.ip)) {
+      lastError = '${t.ip} 已在列表中';
+      _emitSession();
+      return;
+    }
+    targets.add(t);
+    await persist();
+    _emitTargets();
+    await _syncAfterListChange(reason: '新增 ${t.ip}');
+  }
+
+  /// 批量新增：一次写入本地列表，并只触发一轮自动下发。
+  /// 返回新增条数；已存在的 IP 会被跳过。
+  Future<int> addTargetsBatch(List<BlockTarget> items) async {
+    var added = 0;
+    final seen = <String>{for (final e in targets) e.ip};
+    for (final t in items) {
+      final ip = t.ip.trim();
+      if (ip.isEmpty || seen.contains(ip)) continue;
+      seen.add(ip);
+      targets.add(BlockTarget(
+        ip: ip,
+        note: t.note,
+        mac: t.mac,
+        blockInput: false,
+        enabled: t.enabled,
+        createdAt: t.createdAt,
+      ));
+      added++;
+    }
+    if (added == 0) {
+      lastError = '没有可新增的 IP（可能均已存在）';
+      _emitSession();
+      return 0;
+    }
+    await persist();
+    _emitTargets();
+    await _syncAfterListChange(reason: '批量新增（+$added）');
+    return added;
+  }
+
+  Future<void> updateTarget(BlockTarget old, BlockTarget next) async {
+    final i = targets.indexOf(old);
+    if (i >= 0) targets[i] = next;
+    await persist();
+    _emitTargets();
+    final removed = <BlockTarget>[];
+    // IP 变更：旧 IP 需先从现网卸下
+    if (old.ip != next.ip) removed.add(old);
+    // 从启用改为禁用：也要卸下
+    if (old.enabled && !next.enabled && old.ip == next.ip) removed.add(old);
+    await _syncAfterListChange(
+      removed: removed,
+      reason: old.ip == next.ip ? '更新 ${next.ip}' : '更新 ${old.ip} → ${next.ip}',
+    );
+  }
+
+  Future<void> removeFromList(BlockTarget t) async {
+    targets.remove(t);
+    await persist();
+    _emitTargets();
+    await _syncAfterListChange(removed: [t], reason: '移除 ${t.ip}');
+  }
+
+  Future<void> addDomain(DomainBlock t) async {
+    final name = DomainStringRules.normalize(t.domain);
+    if (!DomainStringRules.isValidDomain(name)) {
+      lastError = '域名不合法：$name';
+      _emitSession();
+      return;
+    }
+    if (domains.any((e) => DomainStringRules.normalize(e.domain) == name)) {
+      lastError = '$name 已在域名列表中';
+      _emitSession();
+      return;
+    }
+    domains.add(t.copyWith(domain: name));
+    await persist();
+    _emitTargets();
+    await _syncAfterListChange(reason: '新增域名 $name');
+  }
+
+  Future<int> addDomainsBatch(List<DomainBlock> items) async {
+    var added = 0;
+    final seen = <String>{for (final e in domains) DomainStringRules.normalize(e.domain)};
+    for (final t in items) {
+      final name = DomainStringRules.normalize(t.domain);
+      if (!DomainStringRules.isValidDomain(name) || seen.contains(name)) continue;
+      seen.add(name);
+      domains.add(t.copyWith(domain: name));
+      added++;
+    }
+    if (added == 0) {
+      lastError = '没有可新增的域名（可能均已存在或无效）';
+      _emitSession();
+      return 0;
+    }
+    await persist();
+    _emitTargets();
+    await _syncAfterListChange(reason: '批量新增域名（+$added）');
+    return added;
+  }
+
+  Future<void> updateDomain(DomainBlock old, DomainBlock next) async {
+    final i = domains.indexOf(old);
+    if (i < 0) return;
+    final normalized = DomainStringRules.normalize(next.domain);
+    if (!DomainStringRules.isValidDomain(normalized)) {
+      lastError = '域名不合法：$normalized';
+      _emitSession();
+      return;
+    }
+    final updated = next.copyWith(domain: normalized);
+    domains[i] = updated;
+    await persist();
+    _emitTargets();
+    final removed = <DomainBlock>[];
+    if (DomainStringRules.normalize(old.domain) != normalized) removed.add(old);
+    if (old.enabled && !updated.enabled && DomainStringRules.normalize(old.domain) == normalized) {
+      removed.add(old);
+    }
+    await _syncAfterListChange(
+      removedDomains: removed,
+      reason: DomainStringRules.normalize(old.domain) == normalized
+          ? '更新域名 $normalized'
+          : '更新域名 ${old.domain} → $normalized',
+    );
+  }
+
+  Future<void> removeDomain(DomainBlock t) async {
+    domains.remove(t);
+    await persist();
+    _emitTargets();
+    await _syncAfterListChange(removedDomains: [t], reason: '移除域名 ${t.domain}');
+  }
+
+  Future<void> importKnownTargets() async {
+    var added = 0;
+    for (final t in FirewallService.knownVerifiedTargets()) {
+      if (!targets.any((e) => e.ip == t.ip)) {
+        targets.add(t);
+        added++;
+      }
+    }
+    await persist();
+    _emitTargets();
+    if (added > 0) {
+      await _syncAfterListChange(reason: '导入已核查目标（+$added）');
+    }
+  }
+
+  Future<void> importFirewallUser(String text) async {
+    // 捕获 FORWARD/INPUT 与 -s/-d，但只按 IP 去重导入；INPUT 阻断已废弃。
+    final re = RegExp(r'iptables -I (?:FORWARD|INPUT) 1 -(?:s|d) (\d+\.\d+\.\d+\.\d+)');
+    final map = <String, BlockTarget>{};
+    for (final m in re.allMatches(text)) {
+      final ip = m.group(1)!;
+      map.putIfAbsent(
+        ip,
+        () => BlockTarget(ip: ip, note: '从 firewall.user 导入'),
+      );
+    }
+    var added = 0;
+    for (final t in map.values) {
+      if (!targets.any((e) => e.ip == t.ip)) {
+        targets.add(t);
+        added++;
+      }
+    }
+    await persist();
+    log('[IMPORT] 从 firewall.user 解析出 ${map.length} 个目标（新增 $added）。');
+    _emitTargets();
+    if (added > 0) {
+      await _syncAfterListChange(reason: '导入现网规则（+$added）');
+    }
+  }
+
+  // ------------------------------------------------------------------ 命中通知
+
+  Map<String, int> _enabledHitMap(Snapshot snap) {
+    final map = <String, int>{};
+    for (final t in targets) {
+      if (!t.enabled) continue;
+      map[t.ip] = snap.hitPackets(t.ip);
+    }
+    return map;
+  }
+
+  Map<String, String> _enabledNoteMap() {
+    final map = <String, String>{};
+    for (final t in targets) {
+      if (!t.enabled) continue;
+      if (t.note.trim().isNotEmpty) map[t.ip] = t.note.trim();
+    }
+    return map;
+  }
+
+  /// 连接成功后只建基线，不因历史命中弹通知。
+  void _primeHitBaseline(Snapshot snap) {
+    _hitMonitor.reset();
+    _hitMonitor.observe(_enabledHitMap(snap), notes: _enabledNoteMap());
+  }
+
+  Future<void> _emitHitNotifications(Snapshot snap) async {
+    final alerts = _hitMonitor.observe(
+      _enabledHitMap(snap),
+      notes: _enabledNoteMap(),
+    );
+    if (alerts.isEmpty) return;
+    for (final a in alerts) {
+      log('[HIT] ${a.body}');
+    }
+    await _notifier.showHitAlerts(alerts);
+  }
+
+  // ------------------------------------------------------------------ 辅助
+
+  void setBusy(bool v, [String? msg]) {
+    final wasBusy = busy;
+    busy = v;
+    if (msg != null) statusMessage = msg;
+    if (!v) statusMessage = null;
+    _emitSession();
+    // 空闲后消化排队中的自动下发
+    if (wasBusy && !v && _pendingSync) {
+      unawaited(_flushPendingSync());
+    }
+  }
+
+  void updateProfile({
+    String? host,
+    int? port,
+    String? username,
+    String? password,
+    Transport? transport,
+    bool? auto,
+  }) {
+    profile
+      ..host = host ?? profile.host
+      ..port = port ?? profile.port
+      ..username = username ?? profile.username
+      ..password = password ?? profile.password
+      ..transport = transport ?? profile.transport
+      ..autoDetectGateway = auto ?? profile.autoDetectGateway;
+    if (transport != null) {
+      // 切换协议时给出合理的默认端口
+      if (transport == Transport.ssh && profile.port == 23) profile.port = 22;
+      if (transport == Transport.telnet && profile.port == 22) profile.port = 23;
+    }
+    unawaited(persist());
+    _emitSession();
+  }
+
+  @override
+  void dispose() {
+    _stopMonitors();
+    _logNotifyTimer?.cancel();
+    _logNotifyTimer = null;
+    sessionTick.dispose();
+    snapshotTick.dispose();
+    targetsTick.dispose();
+    logTick.dispose();
+    unawaited(_session?.close());
+    super.dispose();
+  }
+}
+
+/// 会话健康状态。
+enum HealthState { unknown, healthy, degraded, down }

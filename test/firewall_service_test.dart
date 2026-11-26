@@ -1,0 +1,302 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:xiaomi_router_firewall/core/remote_session.dart';
+import 'package:xiaomi_router_firewall/models/models.dart';
+import 'package:xiaomi_router_firewall/services/firewall_service.dart';
+
+class _FakeSession extends RemoteSession {
+  _FakeSession(this.outputs);
+
+  final Map<String, String> outputs;
+  final List<String> executed = [];
+
+  @override
+  Future<void> connect() async {}
+
+  @override
+  Future<void> close() async {}
+
+  @override
+  bool get isConnected => true;
+
+  @override
+  String get fingerprint => 'fake';
+
+  @override
+  Future<CommandResult> runUnlocked(
+    String command, {
+    Duration timeout = const Duration(seconds: 30),
+    bool silent = false,
+  }) async {
+    executed.add(command);
+    for (final k in outputs.keys) {
+      if (command.contains(k)) {
+        return CommandResult(command: command, stdout: outputs[k]!, stderr: '', exitCode: 0);
+      }
+    }
+    return CommandResult(command: command, stdout: '', stderr: '', exitCode: 0);
+  }
+}
+
+void main() {
+  main2();
+  group('iptables 输出解析', () {
+    test('解析 FORWARD 链的双向 DROP 与计数', () {
+      const text = '''
+Chain INPUT (policy ACCEPT 120 packets, 9876 bytes)
+num   pkts bytes target     prot opt in     out     source               destination
+1        0     0 DROP       all  --  *      *       192.168.31.165        0.0.0.0/0
+
+Chain FORWARD (policy ACCEPT 1 packets, 60 bytes)
+num   pkts bytes target     prot opt in     out     source               destination
+1        0     0 DROP       all  --  *      *       0.0.0.0/0            192.168.31.165
+2        0     0 DROP       all  --  *      *       192.168.31.165        0.0.0.0/0
+3      172 13000 DROP       all  --  *      *       0.0.0.0/0            165.154.6.81
+''';
+      final rules = FirewallService.parseRules(text);
+      expect(rules.length, 4);
+      expect(rules.where((r) => r.chain == 'FORWARD').length, 3);
+      expect(rules.firstWhere((r) => r.destination == '165.154.6.81').packets, 172);
+      expect(rules.firstWhere((r) => r.source == '192.168.31.165').target, 'DROP');
+    });
+  });
+
+  group('持久化块合并', () {
+    test('重复应用只保留一个受管块且不丢失原有内容', () {
+      final session = _FakeSession({});
+      final svc = FirewallService(session);
+      final block = FirewallService.renderPersistenceBlockStatic([
+        BlockTarget(ip: '192.168.31.165', note: 'LAN 疑似目标设备'),
+      ]);
+      final once = svc.mergeFirewallUser('# 原始内容\necho hello\n', block);
+      final twice = svc.mergeFirewallUser(once, block);
+      expect(RegExp(r'managed block').allMatches(twice).length, 2);
+      final ruleLines = twice
+          .split('\n')
+          .where((l) => l.trim().startsWith('iptables'))
+          .where((l) => l.contains('192.168.31.165'))
+          .length;
+      expect(ruleLines, 2, reason: '仅双向 FORWARD，不含重复');
+      expect(twice.contains('echo hello'), isTrue);
+    });
+
+    test('默认只生成双向 FORWARD，不生成 INPUT', () {
+      final block = FirewallService.renderPersistenceBlockStatic([
+        BlockTarget(ip: '165.154.6.81'),
+      ]);
+      expect(RegExp(r'iptables -I FORWARD 1 -s 165\.154\.6\.81').allMatches(block).length, 1);
+      expect(RegExp(r'iptables -I FORWARD 1 -d 165\.154\.6\.81').allMatches(block).length, 1);
+      expect(block.contains('iptables -I INPUT'), isFalse);
+    });
+
+    test('显式开启 blockInput 才生成 INPUT 规则', () {
+      final block = FirewallService.renderPersistenceBlockStatic([
+        BlockTarget(ip: '192.168.1.165', blockInput: true),
+      ]);
+      expect(block.contains('iptables -I INPUT 1 -s 192.168.1.165'), isTrue);
+      expect(block.contains('iptables -I FORWARD 1 -s 192.168.1.165'), isTrue);
+      expect(block.contains('iptables -I FORWARD 1 -d 192.168.1.165'), isTrue);
+    });
+  });
+
+  group('核查判定', () {
+    test('识别缺失 INPUT 与未持久化', () {
+      final snap = Snapshot(
+        host: '192.168.31.1',
+        transport: Transport.ssh,
+        takenAt: DateTime(2026, 1, 1),
+        kernel: '',
+        model: '',
+        rules: [
+          LiveRule(
+            chain: 'FORWARD',
+            lineNumber: 1,
+            target: 'DROP',
+            source: '192.168.1.165',
+            destination: '0.0.0.0/0',
+            packets: 0,
+            bytes: 0,
+            raw: '',
+          ),
+          LiveRule(
+            chain: 'FORWARD',
+            lineNumber: 2,
+            target: 'DROP',
+            source: '0.0.0.0/0',
+            destination: '192.168.1.165',
+            packets: 0,
+            bytes: 0,
+            raw: '',
+          ),
+        ],
+        firewallUser: 'iptables -I FORWARD 1 -s 192.168.1.165 -j DROP',
+        arpTable: '',
+        interfaces: '',
+      );
+      expect(snap.forwardBlocked('192.168.1.165'), isTrue);
+      expect(snap.inputBlocked('192.168.1.165'), isFalse);
+      expect(snap.persisted('192.168.1.165'), isTrue);
+      expect(snap.persisted('165.154.6.81'), isFalse);
+    });
+  });
+}
+
+/// 现网 /etc/firewall.user 真实内容（小米路由器 RCM 固件）节选。
+const String realFirewallUser = '''
+#
+#TARGET: /etc/firewall.user
+#
+iptables -t mangle -A FORWARD -m dscp --dscp-class BE -j MARK --set-mark 0
+iptables -t mangle -A FORWARD -m dscp --dscp-class CS2 -j MARK --set-mark 2
+
+# Block 165.154.6.81
+iptables -I FORWARD 1 -s 165.154.6.81 -j DROP
+iptables -I FORWARD 1 -d 165.154.6.81 -j DROP
+iptables -I INPUT 1 -s 165.154.6.81 -j DROP
+iptables -I FORWARD 1 -s 192.168.31.165 -j DROP
+iptables -I FORWARD 1 -d 192.168.31.165 -j DROP
+iptables -I FORWARD 1 -s 192.168.1.165 -j DROP
+iptables -I FORWARD 1 -d 192.168.1.165 -j DROP
+iptables -I INPUT 1 -s 192.168.31.165 -j DROP
+''';
+
+void main2() {
+  group('现网规则识别与合并', () {
+    test('识别文件中既有的三条封禁 IP', () {
+      final ips = FirewallService.extractManagedIps(realFirewallUser);
+      expect(ips.length, 3);
+      expect(ips, contains('165.154.6.81'));
+      expect(ips, contains('192.168.31.165'));
+      expect(ips, contains('192.168.1.165'));
+    });
+
+    test('合并时保留 mangle DSCP 规则且不重复写入历史 IP', () {
+      final svc = FirewallService(_FakeSession({}));
+      final legacy = FirewallService.extractManagedIps(realFirewallUser);
+      final toWrite = [
+        BlockTarget(ip: '165.154.6.81'),
+        BlockTarget(ip: '192.168.31.165'),
+        BlockTarget(ip: '192.168.1.165'),
+        BlockTarget(ip: '10.0.0.5'),
+      ].where((t) => !legacy.contains(t.ip)).toList();
+
+      final merged = svc.mergeFirewallUser(
+        realFirewallUser,
+        FirewallService.renderPersistenceBlockStatic(toWrite),
+      );
+      // 原有 mangle 规则必须保留
+      expect(merged.contains('--dscp-class BE'), isTrue);
+      expect(merged.contains('--dscp-class CS2'), isTrue);
+      // 历史 IP 不应出现在受管块中（避免重复）
+      final block = merged.split('# >>> xrf managed block').last;
+      expect(block.contains('165.154.6.81'), isFalse);
+      expect(block.contains('192.168.31.165'), isFalse);
+      expect(block.contains('192.168.1.165'), isFalse);
+      // 新目标应写入
+      expect(block.contains('10.0.0.5'), isTrue);
+    });
+
+    test('全为历史规则时受管块为空但文件内容完整', () {
+      final svc = FirewallService(_FakeSession({}));
+      final merged = svc.mergeFirewallUser(
+        realFirewallUser,
+        FirewallService.renderPersistenceBlockStatic(const []),
+      );
+      expect(merged.contains('--dscp-class BE'), isTrue);
+      expect(merged.contains('165.154.6.81'), isTrue);
+      expect(merged.contains('192.168.31.165'), isTrue);
+    });
+
+    test('mergeWithDedup 生产路径不把历史 IP 写入受管块', () {
+      final svc = FirewallService(_FakeSession({}));
+      final merged = svc.mergeWithDedup(realFirewallUser, [
+        BlockTarget(ip: '165.154.6.81'),
+        BlockTarget(ip: '10.0.0.5'),
+      ]);
+      expect(merged.contains('--dscp-class BE'), isTrue);
+      final block = merged.split('# >>> xrf managed block').last;
+      expect(block.contains('165.154.6.81'), isFalse);
+      expect(block.contains('10.0.0.5'), isTrue);
+    });
+
+    test('removeLegacyIpLines 可清除历史手工封禁行', () {
+      final cleaned = FirewallService.removeLegacyIpLines(
+        realFirewallUser,
+        ['192.168.31.165', '165.154.6.81'],
+      );
+      expect(cleaned.contains('192.168.31.165'), isFalse);
+      expect(cleaned.contains('165.154.6.81'), isFalse);
+      expect(cleaned.contains('iptables -I FORWARD 1 -s 192.168.1.165'), isTrue);
+      expect(cleaned.contains('--dscp-class BE'), isTrue);
+    });
+
+    test('removeLegacyIpLines 覆盖 -A、/32、ebtables 与注释', () {
+      const raw = '''
+# Block 10.0.0.9 old
+iptables -A FORWARD -s 10.0.0.9/32 -j DROP
+iptables -I INPUT -s 10.0.0.9 -j DROP
+ebtables -t filter -I FORWARD -s aa:bb:cc:dd:ee:ff -j DROP
+iptables -I FORWARD 1 -s 10.0.0.8 -j DROP
+echo keep
+''';
+      final cleaned = FirewallService.removeLegacyIpLines(
+        raw,
+        ['10.0.0.9'],
+        macs: ['aa:bb:cc:dd:ee:ff'],
+      );
+      expect(cleaned.contains('10.0.0.9'), isFalse);
+      expect(cleaned.contains('aa:bb:cc:dd:ee:ff'), isFalse);
+      expect(cleaned.contains('10.0.0.8'), isTrue);
+      expect(cleaned.contains('echo keep'), isTrue);
+    });
+  });
+
+  group('批量快照', () {
+    test('light 快照单次命令并解析 RULES 段', () async {
+      const bundled = '''
+__WB_RULES__
+Chain FORWARD (policy ACCEPT 1 packets, 60 bytes)
+num   pkts bytes target     prot opt in     out     source               destination
+1       12  1200 DROP       all  --  *      *       192.168.31.165        0.0.0.0/0
+__WB_END__
+''';
+      final session = _FakeSession({'__WB_RULES__': bundled});
+      final svc = FirewallService(session);
+      final snap = await svc.snapshot(light: true, silent: true);
+      expect(session.executed.length, 1);
+      expect(snap.rules.length, 1);
+      expect(snap.rules.first.source, '192.168.31.165');
+      expect(snap.rules.first.packets, 12);
+      expect(snap.kernel, isEmpty);
+    });
+
+    test('full 快照按标记切分各段', () async {
+      const bundled = '''
+__WB_KERNEL__
+Linux miwifi 4.4.0
+__WB_MODEL__
+RA75
+__WB_RULES__
+Chain INPUT (policy ACCEPT 1 packets, 60 bytes)
+num   pkts bytes target     prot opt in     out     source               destination
+1        0     0 ACCEPT     all  --  *      *       0.0.0.0/0            0.0.0.0/0
+__WB_FWU__
+# firewall.user
+__WB_ARP__
+192.168.31.2 dev br-lan
+__WB_IFACE__
+inet 192.168.31.1/24
+__WB_END__
+''';
+      final session = _FakeSession({'__WB_KERNEL__': bundled});
+      final svc = FirewallService(session);
+      final snap = await svc.snapshot();
+      expect(session.executed.length, 1);
+      expect(snap.kernel.contains('Linux miwifi'), isTrue);
+      expect(snap.model, 'RA75');
+      expect(snap.rules.length, 1);
+      expect(snap.firewallUser.contains('firewall.user'), isTrue);
+      expect(snap.arpTable.contains('192.168.31.2'), isTrue);
+      expect(snap.interfaces.contains('192.168.31.1'), isTrue);
+    });
+  });
+}

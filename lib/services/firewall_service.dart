@@ -1,0 +1,848 @@
+/// 小米路由器 iptables 封禁业务层。
+///
+/// 封禁语义（与已核查方案一致）：
+///  - FORWARD 双向 DROP：`iptables -I FORWARD 1 -s <ip> -j DROP` 与 `-d <ip> -j DROP`
+///    插入到 FORWARD 链首条，优先于 fw3 自动生成的转发链。
+///  - INPUT -s DROP（可选）：阻断目标主动访问路由器本机服务（SSH/Web/管理口）。
+///  - 持久化：写入 /etc/firewall.user。小米路由器 OpenWrt 的 /etc/init.d/firewall
+///    在启动与 reload 时会执行该脚本，因此重启后规则仍然生效。
+///  - 防换 IP：可选 ebtables 三层链路（MAC）过滤（需内核支持 ebtables）。
+library;
+
+import '../models/models.dart';
+import '../core/remote_session.dart';
+import 'domain_string_rules.dart';
+
+class FirewallService {
+  FirewallService(this.session, {this.marker = 'xrf'});
+
+  final RemoteSession session;
+
+  /// 持久化块的标记，便于幂等重写与卸载。
+  final String marker;
+
+  static const String firewallUserPath = '/etc/firewall.user';
+
+  // ---------------------------------------------------------------- 查询
+
+  /// 采集路由器实时快照。
+  ///
+  /// [light] 为 true 时只拉 iptables 规则与 firewall.user（供 1s 自动刷新），
+  /// 其余字段置空，由调用方用上一份快照补全。
+  /// 所有段合并为单次远程命令，显著降低 SSH/Telnet 往返。
+  Future<Snapshot> snapshot({bool light = false, bool silent = false}) async {
+    final cmd = light ? _lightSnapshotCmd() : _fullSnapshotCmd();
+    final raw = await session.run(cmd, silent: silent, timeout: const Duration(seconds: 25));
+    final parts = _splitMarked(raw.combined);
+
+    if (light) {
+      return Snapshot(
+        host: '',
+        transport: Transport.ssh,
+        takenAt: DateTime.now(),
+        kernel: '',
+        model: '',
+        rules: parseRules(parts['RULES'] ?? ''),
+        firewallUser: parts['FWU'] ?? '',
+        arpTable: '',
+        interfaces: '',
+        uptimeSeconds: parseUptime(parts['UPTIME'] ?? ''),
+      );
+    }
+
+    return Snapshot(
+      host: '',
+      transport: Transport.ssh,
+      takenAt: DateTime.now(),
+      kernel: (parts['KERNEL'] ?? '').trim(),
+      model: _formatModel(parts['MODEL'] ?? ''),
+      rules: parseRules(parts['RULES'] ?? ''),
+      firewallUser: parts['FWU'] ?? '',
+      arpTable: (parts['ARP'] ?? '').trim(),
+      interfaces: (parts['IFACE'] ?? '').trim(),
+      uptimeSeconds: parseUptime(parts['UPTIME'] ?? ''),
+    );
+  }
+
+  /// 轻量刷新只拉规则计数与 uptime；firewall.user 变化不频繁，由全量/业务操作刷新。
+  String _lightSnapshotCmd() =>
+      'echo __WB_UPTIME__; cat /proc/uptime 2>/dev/null; '
+      'echo __WB_RULES__; iptables -L -n -v -x --line-numbers 2>/dev/null; '
+      'echo __WB_END__';
+
+  String _fullSnapshotCmd() =>
+      'echo __WB_UPTIME__; cat /proc/uptime 2>/dev/null; '
+      'echo __WB_KERNEL__; uname -a; cat /proc/version 2>/dev/null | head -1; '
+      'echo __WB_MODEL__; '
+      r"cat /proc/sys/kernel/hostname;"
+      r"cat /tmp/sysinfo/model;"
+      r"tr -d '\000' </proc/device-tree/model;"
+      r"uci -q get misc.hardware.model; "
+      'echo __WB_RULES__; iptables -L -n -v -x --line-numbers 2>/dev/null; '
+      'echo __WB_FWU__; cat $firewallUserPath 2>/dev/null; '
+      'echo __WB_ARP__; ip neigh 2>/dev/null || cat /proc/net/arp 2>/dev/null; '
+      'echo __WB_IFACE__; ip -4 addr 2>/dev/null | grep -E "inet |^[0-9]+:" || ifconfig 2>/dev/null; '
+      'echo __WB_END__';
+
+  /// 解析 `/proc/uptime` 首字段（秒）。
+  static int parseUptime(String raw) {
+    final token = raw.trim().split(RegExp(r'\s+')).where((e) => e.isNotEmpty);
+    if (token.isEmpty) return 0;
+    final v = double.tryParse(token.first) ?? 0;
+    return v.isFinite ? v.floor() : 0;
+  }
+
+  /// 按 `__WB_<TAG>__` 标记切分批量命令输出。
+  static Map<String, String> _splitMarked(String text) {
+    final markers = <String, String>{};
+    final re = RegExp(r'__WB_([A-Z]+)__');
+    final matches = re.allMatches(text).toList();
+    for (var i = 0; i < matches.length; i++) {
+      final tag = matches[i].group(1)!;
+      if (tag == 'END') continue;
+      final start = matches[i].end;
+      final end = i + 1 < matches.length ? matches[i + 1].start : text.length;
+      markers[tag] = text.substring(start, end).trim();
+    }
+    return markers;
+  }
+
+  /// 整理型号采集输出：去空、去重、过滤命令回显碎片、用 · 连接。
+  static String formatModel(String raw) => _formatModel(raw);
+
+  static String _formatModel(String raw) {
+    final parts = <String>[];
+    final seen = <String>{};
+    for (final line in raw.split(RegExp(r'[\r\n]+'))) {
+      final v = line.replaceAll(RegExp(r'\u0000'), ' ').trim();
+      if (v.isEmpty) continue;
+      if (_looksLikeShellEcho(v)) continue;
+      if (seen.add(v.toLowerCase())) parts.add(v);
+    }
+    return parts.join(' · ');
+  }
+
+  /// Telnet 折行回显/命令碎片判定（例如 `del 2>/dev/null;`）。
+  static bool _looksLikeShellEcho(String line) {
+    final t = line.trim();
+    if (t.isEmpty) return true;
+    if (t.contains('2>/dev/null') || t.contains('>/dev/null')) return true;
+    if (t.contains('/proc/') || t.contains('/tmp/sysinfo') || t.contains('device-tree')) {
+      return true;
+    }
+    if (RegExp(r'\b(cat|uci|printf|echo|tr|sed|grep)\b').hasMatch(t)) return true;
+    if (t.startsWith('echo ') || t.startsWith('__WB_')) return true;
+    // 折行碎片：del / re.model / hardwa 等
+    if (RegExp(r'^(del|model|;|null)$', caseSensitive: false).hasMatch(t)) return true;
+    if (RegExp(r'^[A-Za-z0-9_.-]{1,16}\.model$', caseSensitive: false).hasMatch(t)) return true;
+    if (RegExp(r'^(misc\.)?hardwa', caseSensitive: false).hasMatch(t)) return true;
+    return false;
+  }
+
+  /// 解析 `iptables -L -n -v -x --line-numbers` 输出（-x 为精确计数，无 K/M/G）。
+  ///
+  /// 列序：`num pkts bytes target prot opt in out source destination [extra...]`
+  /// 其中 `num` 仅在 `--line-numbers` 下出现，计数列可能带 K/M/G 单位。
+  static List<LiveRule> parseRules(String text) {
+    final rules = <LiveRule>[];
+    String? chain;
+    for (final rawLine in text.split('\n')) {
+      final line = rawLine.trim();
+      if (line.isEmpty) continue;
+      final chainMatch = RegExp(r'^Chain (\S+)').firstMatch(line);
+      if (chainMatch != null) {
+        chain = chainMatch.group(1);
+        continue;
+      }
+      if (chain == null) continue;
+      if (line.startsWith('num')) continue;
+      final cols = line.split(RegExp(r'\s+'));
+      if (cols.length < 8) continue;
+      if (int.tryParse(cols[0]) == null) continue;
+
+      final packets = _numWithSuffix(cols[1]);
+      final bytes = _numWithSuffix(cols[2]);
+      final target = cols[3];
+      final prot = cols[4];
+      final opt = cols[5];
+      final inIface = cols[6];
+      final outIface = cols[7];
+      final src = cols.length > 8 ? cols[8] : '';
+      final dst = cols.length > 9 ? cols[9] : '';
+      final extra = cols.length > 10 ? cols.sublist(10).join(' ') : '';
+
+      rules.add(LiveRule(
+        chain: chain,
+        lineNumber: int.parse(cols[0]),
+        target: target,
+        source: src,
+        destination: dst,
+        packets: packets,
+        bytes: bytes,
+        raw: '$prot $opt in=$inIface out=$outIface $src -> $dst $extra'.trim(),
+      ));
+    }
+    return rules;
+  }
+
+  static int _numWithSuffix(String v) {
+    final m = RegExp(r'^([\d.]+)([KMG]?)$').firstMatch(v);
+    if (m == null) return 0;
+    final n = double.tryParse(m.group(1)!) ?? 0;
+    switch (m.group(2)) {
+      case 'K':
+        return (n * 1000).round();
+      case 'M':
+        return (n * 1000000).round();
+      case 'G':
+        return (n * 1000000000).round();
+      default:
+        return n.round();
+    }
+  }
+
+  // ---------------------------------------------------------------- 生成命令
+
+  /// 单目标的封禁命令序列（幂等：先删除同义规则再插入首条）。
+  List<String> buildBlockCommands(BlockTarget t) {
+    final cmds = <String>[];
+    final ip = t.ip;
+    // 1) 清理同 IP 的既有 DROP 规则，避免重复堆积
+    cmds.add(_purgeIpDrops('FORWARD', ip));
+    cmds.add(_purgeIpDrops('INPUT', ip));
+    // 2) 双向 FORWARD DROP
+    cmds.add('iptables -I FORWARD 1 -s $ip -j DROP');
+    cmds.add('iptables -I FORWARD 1 -d $ip -j DROP');
+    // 3) 可选 INPUT
+    if (t.blockInput) {
+      cmds.add('iptables -I INPUT 1 -s $ip -j DROP');
+    }
+    // 4) 可选 MAC 链路层隔离
+    if (t.mac.trim().isNotEmpty) {
+      final mac = t.mac.trim().toLowerCase();
+      cmds.add('if command -v ebtables >/dev/null 2>&1; then ebtables -t filter -I FORWARD -s $mac -j DROP; ebtables -t filter -I FORWARD -d $mac -j DROP; else echo NO_EBTABLES; fi');
+    }
+    return cmds;
+  }
+
+  List<String> buildUnblockCommands(BlockTarget t) {
+    final cmds = <String>[
+      _purgeIpDrops('FORWARD', t.ip),
+      _purgeIpDrops('INPUT', t.ip),
+    ];
+    if (t.mac.trim().isNotEmpty) {
+      final mac = t.mac.trim().toLowerCase();
+      // ebtables 可能重复插入，循环删到删不动为止
+      cmds.add(
+        'if command -v ebtables >/dev/null 2>&1; then '
+        'i=0; while [ \$i -lt 20 ]; do '
+        'ebtables -t filter -D FORWARD -s $mac -j DROP 2>/dev/null || '
+        'ebtables -t filter -D FORWARD -d $mac -j DROP 2>/dev/null || break; '
+        'i=\$((i+1)); done; else echo NO_EBTABLES; fi',
+      );
+    }
+    return cmds;
+  }
+
+  /// 彻底清除链中与该 IP 相关的 DROP（按行号扫 + 精确 -D，含 /32）。
+  ///
+  /// 旧实现只删 `-s IP -j DROP` 精确形态，遗漏带 /32、多余匹配项或插入位置不同的规则，
+  /// 随后 firewall reload 又会把 firewall.user 残留行加回来。
+  String _purgeIpDrops(String chain, String ip) {
+    // BusyBox 友好：用 grep/awk 找行号，反复 -D <num>，再补精确规格删除。
+    // awk 必须用单引号，否则 shell 会吞掉 \$1。
+    return 'i=0; while [ \$i -lt 40 ]; do '
+        'n=\$(iptables -L $chain -n --line-numbers 2>/dev/null | '
+        'grep -E "^[0-9]+[[:space:]]+DROP[[:space:]]" | '
+        'grep -E "(^|[[:space:]])$ip(/32)?([[:space:]]|\$)" | '
+        "head -1 | awk '{print \$1}'); "
+        '[ -z "\$n" ] && break; '
+        'iptables -D $chain \$n 2>/dev/null || break; '
+        'i=\$((i+1)); done; '
+        'for _ in 1 2 3 4 5 6 7 8 9 10; do '
+        'iptables -D $chain -s $ip -j DROP 2>/dev/null || '
+        'iptables -D $chain -s $ip/32 -j DROP 2>/dev/null || '
+        'iptables -D $chain -d $ip -j DROP 2>/dev/null || '
+        'iptables -D $chain -d $ip/32 -j DROP 2>/dev/null || break; '
+        'done; true';
+  }
+
+  /// 生成 /etc/firewall.user 中的持久化块（静态版本，用于未连接时预览）。
+  static String renderPersistenceBlockStatic(
+    List<BlockTarget> targets, {
+    List<DomainBlock> domains = const [],
+  }) =>
+      _renderBlock(
+        targets.where((t) => t.enabled).toList(),
+        DateTime.now(),
+        domains: domains.where((t) => t.enabled).toList(),
+      );
+
+  /// 生成 /etc/firewall.user 中的持久化块。
+  String renderPersistenceBlock(
+    List<BlockTarget> targets, {
+    List<DomainBlock> domains = const [],
+  }) =>
+      _renderBlock(
+        targets.where((t) => t.enabled).toList(),
+        DateTime.now(),
+        marker: marker,
+        domains: domains.where((t) => t.enabled).toList(),
+      );
+
+  static String _renderBlock(
+    List<BlockTarget> targets,
+    DateTime now, {
+    String marker = 'xrf',
+    List<DomainBlock> domains = const [],
+  }) {
+    final active = targets;
+    final b = StringBuffer();
+    b.writeln('# >>> $marker managed block — 由 Router Firewall Manager 自动生成，请勿手工编辑 >>>');
+    b.writeln('# 更新时间: ${now.toIso8601String()}');
+    b.writeln('# 说明: 小米路由器 /etc/init.d/firewall 启动与 reload 时会执行本文件，');
+    b.writeln('#       故此处规则在防火墙重启、路由器重启后仍会加载。');
+    for (final t in active) {
+      final note = t.note.trim().isEmpty ? '' : '  # ${t.note.trim()}';
+      b.writeln('');
+      b.writeln('# --- ${t.ip}$note');
+      b.writeln('iptables -I FORWARD 1 -s ${t.ip} -j DROP');
+      b.writeln('iptables -I FORWARD 1 -d ${t.ip} -j DROP');
+      if (t.blockInput) {
+        b.writeln('iptables -I INPUT 1 -s ${t.ip} -j DROP');
+      }
+      if (t.mac.trim().isNotEmpty) {
+        final mac = t.mac.trim().toLowerCase();
+        b.writeln('if command -v ebtables >/dev/null 2>&1; then');
+        b.writeln('  ebtables -t filter -I FORWARD -s $mac -j DROP');
+        b.writeln('  ebtables -t filter -I FORWARD -d $mac -j DROP');
+        b.writeln('else');
+        b.writeln('  echo "[xrf] 警告: 内核不支持 ebtables，MAC 隔离未生效";');
+        b.writeln('fi');
+      }
+    }
+    if (domains.isNotEmpty) {
+      b.writeln('');
+      b.writeln('# --- domain-string（xt_string：DNS / HTTP Host / HTTPS SNI）---');
+      for (final d in domains) {
+        b.writeln('');
+        for (final line in DomainStringRules.persistenceLines(d)) {
+          b.writeln(line);
+        }
+      }
+    }
+    b.writeln('');
+    b.writeln('# <<< $marker managed block end <<<');
+    return b.toString();
+  }
+
+  /// 识别文件中已存在的封禁规则行（无论是否在受管块内）。
+  ///
+  /// 现网 /etc/firewall.user 可能包含手工写入的历史规则（不在受管块内），
+  /// 这些规则同样会生效，重复写入只会造成冗余，故需在合并时去重。
+  static Set<String> extractManagedIps(String firewallUserContent) {
+    final ips = <String>{};
+    final re = RegExp(
+      r'iptables\b.*\s-[sd]\s+(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?\b',
+      caseSensitive: false,
+    );
+    for (final m in re.allMatches(firewallUserContent)) {
+      ips.add(m.group(1)!);
+    }
+    return ips;
+  }
+
+  /// 剥离受管块后的文件正文（用于识别历史手工规则）。
+  String stripManagedBlock(String existing) {
+    final beginTag = '# >>> $marker managed block';
+    final endTag = '# <<< $marker managed block end';
+    final lines = existing.split('\n');
+    final out = <String>[];
+    var skipping = false;
+    for (final line in lines) {
+      if (line.startsWith(beginTag)) {
+        skipping = true;
+        continue;
+      }
+      if (line.startsWith(endTag)) {
+        skipping = false;
+        continue;
+      }
+      if (!skipping) out.add(line);
+    }
+    return out.join('\n');
+  }
+
+  /// 从正文中删除指定 IP / MAC 相关的 iptables、ebtables 行及对应注释。
+  ///
+  /// 覆盖：`-I/-A`、有无插入位置、`/32`、ebtables MAC、仅含该 IP 的注释行。
+  static String removeLegacyIpLines(
+    String content,
+    Iterable<String> ips, {
+    Iterable<String> macs = const [],
+  }) {
+    final set = ips.map((e) => e.trim()).where((e) => e.isNotEmpty).toSet();
+    final macSet = macs.map((e) => e.trim().toLowerCase()).where((e) => e.isNotEmpty).toSet();
+    if (set.isEmpty && macSet.isEmpty) return content;
+
+    final iptablesRe = RegExp(
+      r'^\s*iptables\b.*\s-[sd]\s+(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?\b',
+      caseSensitive: false,
+    );
+    final ebtablesRe = RegExp(
+      r'^\s*ebtables\b.*\s-[sd]\s+([0-9a-f:.-]+)\b',
+      caseSensitive: false,
+    );
+
+    final out = <String>[];
+    for (final line in content.split('\n')) {
+      final trimmed = line.trimLeft();
+
+      final im = iptablesRe.firstMatch(trimmed);
+      if (im != null && set.contains(im.group(1))) continue;
+
+      if (trimmed.toLowerCase().startsWith('iptables')) {
+        var hit = false;
+        for (final ip in set) {
+          if (RegExp('(^|\\s)${RegExp.escape(ip)}(/\\d+)?(\\s|\\b|\$)').hasMatch(trimmed)) {
+            hit = true;
+            break;
+          }
+        }
+        if (hit) continue;
+      }
+
+      final em = ebtablesRe.firstMatch(trimmed);
+      if (em != null && macSet.contains(em.group(1)!.toLowerCase())) continue;
+
+      if (trimmed.startsWith('#')) {
+        var dropComment = false;
+        for (final ip in set) {
+          if (RegExp('(^|\\s|#)${RegExp.escape(ip)}(\\s|\\b|\$)').hasMatch(trimmed)) {
+            dropComment = true;
+            break;
+          }
+        }
+        if (!dropComment) {
+          for (final mac in macSet) {
+            if (trimmed.toLowerCase().contains(mac)) {
+              dropComment = true;
+              break;
+            }
+          }
+        }
+        if (dropComment) continue;
+      }
+      out.add(line);
+    }
+    return out.join('\n');
+  }
+
+  /// 用新块替换文件中既有的受管块；无块则追加。
+  ///
+  /// 重要：受管块之外的历史规则（现网 mangle DSCP、手工封禁等）一律保留，
+  /// 仅当某 IP 已存在于历史规则中时，才从受管块里剔除该 IP，避免重复插入。
+  String mergeFirewallUser(String existing, String newBlock) {
+    final beginTag = '# >>> $marker managed block';
+    final endTag = '# <<< $marker managed block end';
+    final lines = existing.split('\n');
+    final out = <String>[];
+    var skipping = false;
+    var replaced = false;
+    for (final line in lines) {
+      if (line.startsWith(beginTag)) {
+        skipping = true;
+        if (!replaced) {
+          out.addAll(newBlock.trimRight().split('\n'));
+          replaced = true;
+        }
+        continue;
+      }
+      if (line.startsWith(endTag)) {
+        skipping = false;
+        continue;
+      }
+      if (!skipping) out.add(line);
+    }
+    if (!replaced) {
+      final joined = out.join('\n').trimRight();
+      return '${joined.isEmpty ? '' : '$joined\n\n'}$newBlock';
+    }
+    return out.join('\n');
+  }
+
+  /// 合并时剔除已存在于历史正文中的 IP，避免受管块重复插入。
+  String mergeWithDedup(
+    String existing,
+    List<BlockTarget> active, {
+    List<DomainBlock> domains = const [],
+  }) {
+    final legacyBody = stripManagedBlock(existing);
+    final legacyIps = extractManagedIps(legacyBody);
+    final toWrite = active.where((t) => !legacyIps.contains(t.ip)).toList();
+    // 域名 string 规则始终写入受管块（历史手工行按域名清理，不做 IP 式去重）
+    return mergeFirewallUser(
+      existing,
+      renderPersistenceBlock(toWrite, domains: domains),
+    );
+  }
+
+  /// 从正文删除指定域名相关的 string 规则行与注释。
+  static String removeLegacyDomainLines(String content, Iterable<String> domains) {
+    final set = domains
+        .map(DomainStringRules.normalize)
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    if (set.isEmpty) return content;
+    final out = <String>[];
+    for (final line in content.split('\n')) {
+      final trimmed = line.trimLeft();
+      var drop = false;
+      for (final d in set) {
+        if (trimmed.startsWith('#') &&
+            RegExp('(^|\\s|#)domain\\s+${RegExp.escape(d)}(\\s|\\b|\$)').hasMatch(trimmed)) {
+          drop = true;
+          break;
+        }
+        if (trimmed.startsWith('iptables') &&
+            DomainStringRules.textHasDomainRule(trimmed, d, kind: 'dns')) {
+          drop = true;
+          break;
+        }
+        if (trimmed.startsWith('iptables') &&
+            DomainStringRules.textHasDomainRule(trimmed, d, kind: 'http')) {
+          drop = true;
+          break;
+        }
+        if (trimmed.startsWith('iptables') &&
+            DomainStringRules.textHasDomainRule(trimmed, d, kind: 'https')) {
+          drop = true;
+          break;
+        }
+      }
+      if (!drop) out.add(line);
+    }
+    return out.join('\n');
+  }
+
+  /// 用 heredoc 直接写入远程文件，避免 base64 编解码。
+  Future<CommandResult> writeFile(String path, String content) async {
+    final tmp = '$path.xrf.tmp';
+    var marker = 'XRF_EOF_${DateTime.now().microsecondsSinceEpoch}';
+    while (content.contains(marker)) {
+      marker = 'XRF_EOF_${DateTime.now().microsecondsSinceEpoch}_${content.hashCode.abs()}';
+    }
+    final body = content.endsWith('\n') ? content : '$content\n';
+    final cmd = 'mkdir -p /tmp/xrf && cat > $tmp <<\'$marker\'\n'
+        '$body'
+        '$marker\n'
+        'chmod 755 $tmp && mv $tmp $path && sync && echo WRITE_OK';
+    return session.run(cmd);
+  }
+
+  // ---------------------------------------------------------------- 高层操作
+
+  /// 应用封禁：执行规则 -> 写持久化 -> 校验。
+  ///
+  /// [extraStripIps] / [extraStripMacs]：刚从列表删除的目标，需一并从 firewall.user 清掉，
+  /// 否则随后的 firewall reload 会把残留行加回运行时。
+  Future<OperationReport> applyAll(
+    List<BlockTarget> targets, {
+    List<DomainBlock> domains = const [],
+    Iterable<String> extraStripIps = const [],
+    Iterable<String> extraStripMacs = const [],
+    Iterable<String> extraStripDomains = const [],
+  }) async {
+    final steps = <CommandResult>[];
+    final active = targets.where((t) => t.enabled).toList();
+    final activeDomains = domains.where((t) => t.enabled).toList();
+    for (final t in active) {
+      for (final cmd in buildBlockCommands(t)) {
+        steps.add(await session.run(cmd));
+      }
+    }
+    for (final d in activeDomains) {
+      for (final cmd in DomainStringRules.buildBlockCommands(d)) {
+        steps.add(await session.run(cmd));
+      }
+    }
+    // 持久化：清掉「已禁用 / 刚删除」目标的历史行，再写受管块，避免 reload 加回
+    final existing = (await session.run('cat $firewallUserPath 2>/dev/null')).combined;
+    final disabled = targets.where((t) => !t.enabled).toList();
+    final disabledDomains = domains.where((t) => !t.enabled).toList();
+    final stripIps = <String>{
+      ...disabled.map((t) => t.ip),
+      ...extraStripIps,
+    };
+    final stripMacs = <String>{
+      ...disabled.map((t) => t.mac),
+      ...extraStripMacs,
+    };
+    final stripDomains = <String>{
+      ...disabledDomains.map((t) => DomainStringRules.normalize(t.domain)),
+      ...extraStripDomains.map(DomainStringRules.normalize),
+    }.where((e) => e.isNotEmpty).toSet();
+    for (final d in [
+      ...disabledDomains,
+      ...extraStripDomains.map((name) => DomainBlock(domain: name, enabled: false)),
+    ]) {
+      for (final cmd in DomainStringRules.buildUnblockCommands(d)) {
+        steps.add(await session.run(cmd));
+      }
+    }
+    var cleanedBody = removeLegacyIpLines(
+      stripManagedBlock(existing),
+      stripIps,
+      macs: stripMacs,
+    );
+    cleanedBody = removeLegacyDomainLines(cleanedBody, stripDomains);
+    final merged = mergeWithDedup(cleanedBody, active, domains: activeDomains);
+    final write = await writeFile(firewallUserPath, merged);
+    steps.add(write);
+    // 重载以验证脚本可执行（firewall reload 会重新执行 firewall.user）
+    final reload = await session.run(
+        '(/etc/init.d/firewall reload || fw3 reload) >/dev/null 2>&1; iptables -L FORWARD -n | head -20');
+    steps.add(reload);
+    // reload 后若应删除目标又出现，再强制清一次运行时
+    for (final ip in stripIps) {
+      steps.add(await session.run(_purgeIpDrops('FORWARD', ip)));
+      steps.add(await session.run(_purgeIpDrops('INPUT', ip)));
+    }
+    for (final mac in stripMacs.where((m) => m.trim().isNotEmpty)) {
+      final m = mac.trim().toLowerCase();
+      steps.add(await session.run(
+        'if command -v ebtables >/dev/null 2>&1; then '
+        'i=0; while [ \$i -lt 20 ]; do '
+        'ebtables -t filter -D FORWARD -s $m -j DROP 2>/dev/null || '
+        'ebtables -t filter -D FORWARD -d $m -j DROP 2>/dev/null || break; '
+        'i=\$((i+1)); done; fi',
+      ));
+    }
+    for (final name in stripDomains) {
+      for (final cmd in DomainStringRules.buildUnblockCommands(DomainBlock(domain: name))) {
+        steps.add(await session.run(cmd));
+      }
+    }
+
+    final snap = await snapshot();
+    final audit = _audit(targets, snap);
+    final domainOk = activeDomains.every((d) => DomainStringRules.fullyLive(snap, d));
+    final ok = write.combined.contains('WRITE_OK') && audit.every((a) => a.ok) && domainOk;
+    return OperationReport(
+      title: '应用封禁（IP ${active.length} / 域名 ${activeDomains.length}）',
+      ok: ok,
+      steps: steps,
+      message: ok
+          ? '规则已插入 FORWARD/INPUT 首条并写入 $firewallUserPath，防火墙 reload 后仍生效。'
+          : '部分步骤未达预期，请查看命令记录与核查结果。',
+      snapshot: snap,
+      audit: audit,
+    );
+  }
+
+  /// 解封：删除运行时规则并重写持久化文件。
+  ///
+  /// 同时清除受管块外对应 IP / 域名的历史手工行，避免后续 firewall reload 把已解封目标加回来。
+  Future<OperationReport> removeAll(
+    List<BlockTarget> targets, {
+    required List<BlockTarget> remaining,
+    List<DomainBlock> removedDomains = const [],
+    List<DomainBlock> remainingDomains = const [],
+  }) async {
+    final steps = <CommandResult>[];
+    for (final t in targets) {
+      for (final cmd in buildUnblockCommands(t)) {
+        steps.add(await session.run(cmd));
+      }
+    }
+    for (final d in removedDomains) {
+      for (final cmd in DomainStringRules.buildUnblockCommands(d)) {
+        steps.add(await session.run(cmd));
+      }
+    }
+    final existing = (await session.run('cat $firewallUserPath 2>/dev/null')).combined;
+    final removedIps = targets.map((t) => t.ip).toSet();
+    final removedMacs = targets.map((t) => t.mac).where((m) => m.trim().isNotEmpty);
+    final removedDomainNames = removedDomains
+        .map((d) => DomainStringRules.normalize(d.domain))
+        .where((e) => e.isNotEmpty);
+    // 受管块 + 历史手工行一并清掉，避免后续 firewall reload 加回
+    var cleanedLegacy = removeLegacyIpLines(
+      stripManagedBlock(existing),
+      removedIps,
+      macs: removedMacs,
+    );
+    cleanedLegacy = removeLegacyDomainLines(cleanedLegacy, removedDomainNames);
+    final base = cleanedLegacy.trimRight().isEmpty
+        ? ''
+        : '${cleanedLegacy.trimRight()}\n\n';
+    final active = remaining.where((t) => t.enabled).toList();
+    final activeDomains = remainingDomains.where((t) => t.enabled).toList();
+    final merged = mergeWithDedup(base, active, domains: activeDomains);
+    final write = await writeFile(firewallUserPath, merged);
+    steps.add(write);
+
+    var snap = await snapshot();
+    // 若运行时或持久化仍残留，再强制清一轮
+    final residual = targets
+        .where((t) => snap.forwardBlocked(t.ip) || snap.inputBlocked(t.ip) || snap.persisted(t.ip))
+        .toList();
+    final residualDomains = removedDomains.where((d) {
+      final probe = DomainBlock(
+        domain: d.domain,
+        enabled: true,
+        blockDns: true,
+        blockHttp: true,
+        blockHttps: true,
+      );
+      return DomainStringRules.livePresent(snap, probe, kind: 'dns') ||
+          DomainStringRules.livePresent(snap, probe, kind: 'http') ||
+          DomainStringRules.livePresent(snap, probe, kind: 'https') ||
+          DomainStringRules.persisted(snap, probe, kind: 'dns') ||
+          DomainStringRules.persisted(snap, probe, kind: 'https') ||
+          DomainStringRules.persisted(snap, probe, kind: 'http');
+    }).toList();
+    if (residual.isNotEmpty || residualDomains.isNotEmpty) {
+      for (final t in residual) {
+        for (final cmd in buildUnblockCommands(t)) {
+          steps.add(await session.run(cmd));
+        }
+      }
+      for (final d in residualDomains) {
+        for (final cmd in DomainStringRules.buildUnblockCommands(d)) {
+          steps.add(await session.run(cmd));
+        }
+      }
+      final again = (await session.run('cat $firewallUserPath 2>/dev/null')).combined;
+      var cleanedAgain = removeLegacyIpLines(
+        stripManagedBlock(again),
+        residual.map((t) => t.ip),
+        macs: residual.map((t) => t.mac),
+      );
+      cleanedAgain = removeLegacyDomainLines(
+        cleanedAgain,
+        residualDomains.map((d) => DomainStringRules.normalize(d.domain)),
+      );
+      final base2 = cleanedAgain.trimRight().isEmpty ? '' : '${cleanedAgain.trimRight()}\n\n';
+      final rewrite =
+          await writeFile(firewallUserPath, mergeWithDedup(base2, active, domains: activeDomains));
+      steps.add(rewrite);
+      snap = await snapshot();
+    }
+
+    final stillThere = targets
+        .where((t) => snap.forwardBlocked(t.ip) || snap.inputBlocked(t.ip) || snap.persisted(t.ip))
+        .toList();
+    final stillDomains = removedDomains.where((d) {
+      final probe = DomainBlock(
+        domain: d.domain,
+        enabled: true,
+        blockDns: true,
+        blockHttp: true,
+        blockHttps: true,
+      );
+      return DomainStringRules.livePresent(snap, probe, kind: 'dns') ||
+          DomainStringRules.livePresent(snap, probe, kind: 'http') ||
+          DomainStringRules.livePresent(snap, probe, kind: 'https') ||
+          DomainStringRules.persisted(snap, probe, kind: 'dns') ||
+          DomainStringRules.persisted(snap, probe, kind: 'http') ||
+          DomainStringRules.persisted(snap, probe, kind: 'https');
+    }).toList();
+    final ok = write.combined.contains('WRITE_OK') && stillThere.isEmpty && stillDomains.isEmpty;
+    final residualNames = [
+      ...stillThere.map((t) => t.ip),
+      ...stillDomains.map((d) => d.domain),
+    ];
+    return OperationReport(
+      title: '解除封禁（IP ${targets.length} / 域名 ${removedDomains.length}）',
+      ok: ok,
+      steps: steps,
+      message: ok
+          ? '已删除运行时规则并同步更新 $firewallUserPath。'
+          : '删除未完全成功，残留：${residualNames.join(", ")}。请查看命令记录。',
+      snapshot: snap,
+      audit: _audit(remaining, snap),
+    );
+  }
+
+  /// 仅刷新持久化文件（不改变运行时规则）。
+  Future<OperationReport> syncPersistence(
+    List<BlockTarget> targets, {
+    List<DomainBlock> domains = const [],
+  }) async {
+    final existing = (await session.run('cat $firewallUserPath 2>/dev/null')).combined;
+    final active = targets.where((t) => t.enabled).toList();
+    final disabled = targets.where((t) => !t.enabled).toList();
+    final activeDomains = domains.where((t) => t.enabled).toList();
+    final disabledDomains = domains.where((t) => !t.enabled).toList();
+    var cleaned = removeLegacyIpLines(
+      stripManagedBlock(existing),
+      disabled.map((t) => t.ip),
+      macs: disabled.map((t) => t.mac),
+    );
+    cleaned = removeLegacyDomainLines(
+      cleaned,
+      disabledDomains.map((d) => DomainStringRules.normalize(d.domain)),
+    );
+    final merged = mergeWithDedup(cleaned, active, domains: activeDomains);
+    final w = await writeFile(firewallUserPath, merged);
+    return OperationReport(
+      title: '同步持久化配置',
+      ok: w.combined.contains('WRITE_OK'),
+      steps: [w],
+      message: '已将当前封禁列表（含域名 string）写入 $firewallUserPath。',
+    );
+  }
+
+  /// 执行防火墙重启（验证持久化真实性）。
+  Future<OperationReport> reloadFirewall() async {
+    final r = await session.run(
+        '(/etc/init.d/firewall reload 2>&1 || fw3 reload 2>&1); sleep 1; iptables -L FORWARD -n -v --line-numbers | head -20');
+    final snap = await snapshot();
+    return OperationReport(
+      title: '重启防火墙并校验',
+      ok: r.exitCode == 0 || r.ok,
+      steps: [r],
+      message: '防火墙已 reload，列表为 reload 后的真实状态。',
+      snapshot: snap,
+    );
+  }
+
+  /// 核查：逐条给出 FORWARD/INPUT/持久化/命中统计。
+  List<AuditItem> _audit(List<BlockTarget> targets, Snapshot snap) {
+    return targets.where((t) => t.enabled).map((t) {
+      final fwd = snap.forwardBlocked(t.ip);
+      final inpt = snap.inputBlocked(t.ip);
+      final pers = snap.persisted(t.ip);
+      final issues = <String>[
+        if (!fwd) 'FORWARD 未见 DROP 规则',
+        if (t.blockInput && !inpt) 'INPUT 未见 DROP 规则',
+        if (!pers) '未写入 firewall.user',
+      ];
+      return AuditItem(
+        target: t,
+        lanForwardBlocked: fwd,
+        lanInputBlocked: inpt,
+        persistBlocked: pers,
+        hitPackets: snap.hitPackets(t.ip),
+        issues: issues,
+      );
+    }).toList();
+  }
+
+  /// 导入「已核查」的三条目标，便于首次使用时快速复现现场。
+  static List<BlockTarget> knownVerifiedTargets() => [
+        BlockTarget(
+          ip: '192.168.31.165',
+          note: 'LAN 疑似目标设备',
+        ),
+        BlockTarget(
+          ip: '192.168.1.165',
+          note: 'eth1 WAN 侧 ARP 条目（FAILED，MAC 全 0，疑为残留）',
+        ),
+        BlockTarget(
+          ip: '165.154.6.81',
+          note: '外网 IP（已封，计数已命中）',
+        ),
+      ];
+}

@@ -1,0 +1,65 @@
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart';
+
+import 'services/app_controller.dart';
+import 'services/state_store.dart';
+import 'ui/home_shell.dart';
+import 'ui/theme.dart';
+
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  final store = StateStore();
+  final controller = AppController(store);
+  await controller.init();
+  runApp(RouterFirewallApp(controller: controller, store: store));
+}
+
+class RouterFirewallApp extends StatefulWidget {
+  const RouterFirewallApp({
+    super.key,
+    required this.controller,
+    required this.store,
+  });
+
+  final AppController controller;
+  final StateStore store;
+
+  @override
+  State<RouterFirewallApp> createState() => _RouterFirewallAppState();
+}
+
+class _RouterFirewallAppState extends State<RouterFirewallApp> {
+  ThemeMode _mode = ThemeMode.light;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.store.loadTheme().then((v) {
+      if (!mounted) return;
+      setState(() => _mode = switch (v) {
+            'dark' => ThemeMode.dark,
+            'light' => ThemeMode.light,
+            _ => ThemeMode.system,
+          });
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isWindows = Platform.isWindows;
+    return MaterialApp(
+      title: '小米封禁管理',
+      debugShowCheckedModeBanner: false,
+      themeMode: _mode,
+      theme: AppTheme.applyFallback(AppTheme.light(), isWindows),
+      darkTheme: AppTheme.applyFallback(AppTheme.dark(), isWindows),
+      builder: (context, child) => MediaQuery.withClampedTextScaling(
+        minScaleFactor: 1.0,
+        maxScaleFactor: 1.25,
+        child: child ?? const SizedBox.shrink(),
+      ),
+      home: HomeShell(controller: widget.controller),
+    );
+  }
+}
