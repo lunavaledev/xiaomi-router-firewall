@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:xiaomi_router_firewall/core/remote_session.dart';
 import 'package:xiaomi_router_firewall/models/models.dart';
 import 'package:xiaomi_router_firewall/services/firewall_service.dart';
+import 'package:xiaomi_router_firewall/services/iptables_rule_edit.dart';
 
 class _FakeSession extends RemoteSession {
   _FakeSession(this.outputs);
@@ -57,6 +58,45 @@ num   pkts bytes target     prot opt in     out     source               destina
       expect(rules.where((r) => r.chain == 'FORWARD').length, 3);
       expect(rules.firstWhere((r) => r.destination == '165.154.6.81').packets, 172);
       expect(rules.firstWhere((r) => r.source == '192.168.31.165').target, 'DROP');
+    });
+
+    test('空链（如 macfilter_wan）也会进入 chains 列表', () {
+      const text = '''
+Chain FORWARD (policy ACCEPT 0 packets, 0 bytes)
+num   pkts bytes target     prot opt in     out     source               destination
+1        0     0 macfilter_wan all  --  *      *       0.0.0.0/0            0.0.0.0/0
+
+Chain macfilter_wan (1 references)
+num   pkts bytes target     prot opt in     out     source               destination
+''';
+      final parsed = FirewallService.parseIptables(text);
+      expect(parsed.rules.length, 1);
+      expect(parsed.rules.single.target, 'macfilter_wan');
+      expect(parsed.chains, containsAll(['FORWARD', 'macfilter_wan']));
+      expect(parsed.rules.where((r) => r.chain == 'macfilter_wan'), isEmpty);
+    });
+  });
+
+  group('iptables -S 规则编辑', () {
+    test('解析并重建保留匹配扩展', () {
+      const line =
+          '-A FORWARD -s 192.168.31.165/32 -p tcp -m tcp --dport 443 -j DROP';
+      final spec = IptablesRuleSpec.parse(line, chain: 'FORWARD');
+      expect(spec.source, '192.168.31.165/32');
+      expect(spec.protocol, 'tcp');
+      expect(spec.target, 'DROP');
+      expect(spec.rest, contains('-m tcp'));
+      expect(spec.rest, contains('--dport 443'));
+      final args = spec.toArgs();
+      expect(args, contains('-s 192.168.31.165/32'));
+      expect(args, contains('-j DROP'));
+      expect(args, contains('--dport 443'));
+      expect(IptablesRuleSpec.validateArgs(args), isNull);
+    });
+
+    test('拒绝缺少 -j 或不安全字符', () {
+      expect(IptablesRuleSpec.validateArgs('-s 1.2.3.4'), isNotNull);
+      expect(IptablesRuleSpec.validateArgs('-s 1.2.3.4 -j DROP; reboot'), isNotNull);
     });
   });
 

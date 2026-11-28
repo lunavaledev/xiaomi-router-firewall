@@ -19,7 +19,11 @@ class BasicInfoPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([controller.sessionTick, controller.snapshotTick]),
+      listenable: Listenable.merge([
+        controller.sessionTick,
+        controller.snapshotTick,
+        controller.wanTick,
+      ]),
       builder: (context, _) => _buildBody(context),
     );
   }
@@ -40,12 +44,30 @@ class BasicInfoPage extends StatelessWidget {
                 ? const EmptyState(
                     icon: Icons.info_outline,
                     title: '尚未连接路由器',
-                    hint: '点击左下角「连接」登录后即可查看型号、内核与开机时长。',
+                    hint: '连接路由器后显示。',
                   )
                 : Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       InfoRow(label: '路由器型号', value: _modelLine(c)),
+                      const SizedBox(height: 10),
+                      Divider(color: SemanticColors.border(context)),
+                      const SizedBox(height: 10),
+                      InfoRow(
+                        label: '设备 SN',
+                        value: _serialLine(c),
+                        mono: true,
+                        copyable: true,
+                      ),
+                      const SizedBox(height: 10),
+                      Divider(color: SemanticColors.border(context)),
+                      const SizedBox(height: 10),
+                      InfoRow(
+                        label: 'WAN IP',
+                        value: _wanIpLine(c),
+                        mono: true,
+                        copyable: true,
+                      ),
                       const SizedBox(height: 10),
                       Divider(color: SemanticColors.border(context)),
                       const SizedBox(height: 10),
@@ -64,7 +86,7 @@ class BasicInfoPage extends StatelessWidget {
                       const SizedBox(height: 10),
                       InfoRow(
                         label: '主机指纹',
-                        value: c.profile.hostFingerprint ?? '连接后记录（首次连接自动信任）',
+                        value: c.profile.hostFingerprint ?? '连接后记录',
                         mono: true,
                       ),
                     ],
@@ -88,18 +110,6 @@ class BasicInfoPage extends StatelessWidget {
           ],
           const SizedBox(height: 10),
           const _LocalIfacesSection(),
-          const SizedBox(height: 10),
-          SectionCard(
-            title: '说明',
-            child: Text(
-              '自动获取网关时优先使用本机物理网卡的局域网网关，并忽略 TUN/VPN 与 Clash Fake-IP（198.18.0.0/15）。',
-              style: TextStyle(
-                fontSize: 12.5,
-                height: 1.55,
-                color: muted,
-              ),
-            ),
-          ),
         ],
       ),
     );
@@ -108,6 +118,18 @@ class BasicInfoPage extends StatelessWidget {
   String _modelLine(AppController c) {
     final m = c.snapshot?.model.trim() ?? '';
     return m.isEmpty ? '未能读取型号' : m;
+  }
+
+  String _serialLine(AppController c) {
+    final sn = c.snapshot?.serialNumber.trim() ?? '';
+    return sn.isEmpty ? '未能读取 SN' : sn;
+  }
+
+  String _wanIpLine(AppController c) {
+    final ip = c.wanIp.trim().isNotEmpty ? c.wanIp.trim() : (c.snapshot?.wanIp.trim() ?? '');
+    if (ip.isEmpty) return '未能读取 WAN IP';
+    final iface = c.wanIface.trim().isNotEmpty ? c.wanIface.trim() : (c.snapshot?.wanIface.trim() ?? '');
+    return iface.isEmpty ? ip : '$ip（$iface）';
   }
 
   String _kernelLine(AppController c) {
@@ -190,7 +212,7 @@ class _LocalIfacesSectionState extends State<_LocalIfacesSection> {
               ? EmptyState(
                   icon: Icons.lan_outlined,
                   title: '未读到可用网卡',
-                  hint: _error ?? '请检查本机网络权限，或点击右上角刷新重试。',
+                  hint: _error ?? '刷新重试。',
                   action: OutlinedButton.icon(
                     onPressed: _load,
                     icon: const Icon(Icons.refresh, size: 16),

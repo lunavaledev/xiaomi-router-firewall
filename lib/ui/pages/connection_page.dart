@@ -507,7 +507,7 @@ class _ConnectionForm extends StatelessWidget {
             onChanged: onAutoDetect,
             title: const Text('启动时自动获取网关', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
             subtitle: Text(
-              '优先物理网卡，忽略 TUN / Clash Fake-IP',
+              '忽略 VPN / 代理虚拟网关',
               style: TextStyle(fontSize: 11, color: muted, height: 1.25),
             ),
           ),

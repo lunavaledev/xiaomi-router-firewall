@@ -21,7 +21,7 @@ class AppTokens {
   static const double radiusMd = 6;
   static const double radiusLg = 8;
 
-  static const double sideNavWidth = 232;
+  static const double sideNavWidth = 208;
   static const double bottomBarHeight = 40;
 
   /// 各内容页统一外边距。

@@ -8,11 +8,13 @@ import 'package:flutter/foundation.dart';
 import '../core/network_probe.dart';
 import '../core/remote_session.dart';
 import '../models/models.dart';
+import '../services/conntrack_service.dart';
 import '../services/domain_string_rules.dart';
 import '../services/firewall_service.dart';
 import '../services/hit_monitor.dart';
 import '../services/state_store.dart';
 import '../services/system_notifier.dart';
+import '../services/wan_uptime_history.dart';
 
 /// UI 切片通知源：只 bump 关心该切片的子树，避免 1s 刷新整树闪烁。
 class UiTick extends ChangeNotifier {
@@ -36,6 +38,12 @@ class AppController extends ChangeNotifier {
   /// 运行日志。
   final UiTick logTick = UiTick();
 
+  /// WAN 口实时速率。
+  final UiTick wanTick = UiTick();
+
+  /// 连接跟踪（nf_conntrack）只读快照。
+  final UiTick conntrackTick = UiTick();
+
   // ---- 配置
   ConnectionProfile profile = ConnectionProfile(
     host: '192.168.31.1',
@@ -52,7 +60,15 @@ class AppController extends ChangeNotifier {
   // ---- 会话
   RemoteSession? _session;
   FirewallService? _fw;
+  ConntrackService? _ct;
   Snapshot? snapshot;
+
+  /// 连接跟踪快照（只读）；条目较多，不跟 1s 防火墙刷新绑死。
+  ConntrackSnapshot? conntrack;
+  ConntrackStats? conntrackStats;
+  bool conntrackLoading = false;
+  String? lastConntrackError;
+  bool _conntrackInFlight = false;
   OperationReport? lastReport;
   bool busy = false;
   String? statusMessage;
@@ -71,6 +87,9 @@ class AppController extends ChangeNotifier {
   /// 自动刷新周期（始终开启）。
   Duration autoRefreshInterval = const Duration(seconds: 1);
 
+  /// 运行日志页「动态查看」开启时：静默轮询也输出远程命令与结果。
+  bool logRemoteCommands = false;
+
   Timer? _autoRefreshTimer;
   Timer? _logNotifyTimer;
   bool _refreshInFlight = false;
@@ -88,6 +107,23 @@ class AppController extends ChangeNotifier {
   final HitMonitor _hitMonitor = HitMonitor();
   final SystemNotifier _notifier = SystemNotifier();
 
+  /// WAN 实时速率（字节/秒）；首次采样后才 ready。
+  String wanIface = '';
+  String wanIp = '';
+  double wanRxBps = 0;
+  double wanTxBps = 0;
+  bool wanSpeedReady = false;
+  int? _prevWanRx;
+  int? _prevWanTx;
+  DateTime? _prevWanAt;
+
+  /// 近 24h 公网连通采样。
+  final WanUptimeHistory wanUptime = WanUptimeHistory();
+  final UiTick wanUptimeTick = UiTick();
+  Timer? _wanProbeTimer;
+  bool _wanProbeInFlight = false;
+  bool? lastPublicOnline;
+
   /// busy 期间积压的自动下发请求（合并为一次）。
   bool _pendingSync = false;
   final List<BlockTarget> _pendingRemoved = [];
@@ -95,6 +131,10 @@ class AppController extends ChangeNotifier {
   String _pendingReason = '列表已更新';
 
   bool get connected => _session?.isConnected ?? false;
+
+  /// 局域网在线设备数（邻居表估算）。
+  int get onlineDeviceCount =>
+      FirewallService.countOnlineDevices(snapshot?.arpTable ?? '');
 
   String get healthLabel {
     switch (health) {
@@ -116,6 +156,8 @@ class AppController extends ChangeNotifier {
     if (state.profiles.isNotEmpty) profile = state.profiles.first;
     targets = state.targets;
     domains = state.domains;
+    await wanUptime.load();
+    wanUptimeTick.bump();
     if (targets.isEmpty) {
       targets = FirewallService.knownVerifiedTargets();
       await persist();
@@ -136,6 +178,17 @@ class AppController extends ChangeNotifier {
   void _emitSnapshot() => snapshotTick.bump();
   void _emitTargets() => targetsTick.bump();
   void _emitLogs() => logTick.bump();
+  void _emitWan() => wanTick.bump();
+  void _emitConntrack() => conntrackTick.bump();
+
+  void _clearConntrack() {
+    conntrack = null;
+    conntrackStats = null;
+    lastConntrackError = null;
+    conntrackLoading = false;
+    _conntrackInFlight = false;
+    _emitConntrack();
+  }
 
   /// 业务写操作后同时刷新会话态与快照相关 UI。
   void _emitSessionAndSnapshot() {
@@ -204,7 +257,74 @@ class AppController extends ChangeNotifier {
           raw.interfaces.isNotEmpty ? raw.interfaces : (base?.interfaces ?? ''),
       uptimeSeconds:
           raw.uptimeSeconds > 0 ? raw.uptimeSeconds : (base?.uptimeSeconds ?? 0),
+      serialNumber: raw.serialNumber.isNotEmpty
+          ? raw.serialNumber
+          : (base?.serialNumber ?? ''),
+      wanIface: raw.wanIface.isNotEmpty ? raw.wanIface : (base?.wanIface ?? ''),
+      wanIp: raw.wanIp.isNotEmpty ? raw.wanIp : (base?.wanIp ?? ''),
+      wanRxBytes: raw.wanIface.isNotEmpty ? raw.wanRxBytes : (base?.wanRxBytes ?? 0),
+      wanTxBytes: raw.wanIface.isNotEmpty ? raw.wanTxBytes : (base?.wanTxBytes ?? 0),
     );
+  }
+
+  void _resetWanSpeed() {
+    wanIface = '';
+    wanIp = '';
+    wanRxBps = 0;
+    wanTxBps = 0;
+    wanSpeedReady = false;
+    lastPublicOnline = null;
+    _prevWanRx = null;
+    _prevWanTx = null;
+    _prevWanAt = null;
+    _emitWan();
+  }
+
+  /// 用相邻两次 WAN 字节计数换算实时上下行速率。
+  void _updateWanSpeed(Snapshot s) {
+    final iface = s.wanIface.trim();
+    if (iface.isEmpty) return;
+
+    final rx = s.wanRxBytes;
+    final tx = s.wanTxBytes;
+    final at = s.takenAt;
+    final prevIface = wanIface;
+    final prevRx = _prevWanRx;
+    final prevTx = _prevWanTx;
+    final prevAt = _prevWanAt;
+
+    wanIface = iface;
+    if (s.wanIp.trim().isNotEmpty) wanIp = s.wanIp.trim();
+    _prevWanRx = rx;
+    _prevWanTx = tx;
+    _prevWanAt = at;
+
+    if (prevRx == null || prevTx == null || prevAt == null || prevIface != iface) {
+      wanSpeedReady = false;
+      wanRxBps = 0;
+      wanTxBps = 0;
+      _emitWan();
+      return;
+    }
+
+    final dtMs = at.difference(prevAt).inMilliseconds;
+    if (dtMs < 200) return;
+    final dt = dtMs / 1000.0;
+    final drx = rx - prevRx;
+    final dtx = tx - prevTx;
+    if (drx < 0 || dtx < 0) {
+      // 计数器回绕或重启：下一轮重新采样
+      wanSpeedReady = false;
+      wanRxBps = 0;
+      wanTxBps = 0;
+      _emitWan();
+      return;
+    }
+
+    wanRxBps = drx / dt;
+    wanTxBps = dtx / dt;
+    wanSpeedReady = true;
+    _emitWan();
   }
 
   /// 健康详情优先展示开机时长；不可用时回退为 [fallback]。
@@ -260,10 +380,14 @@ class AppController extends ChangeNotifier {
       await s.connect();
       _session = s;
       _fw = FirewallService(s);
+      _ct = ConntrackService(s);
+      _clearConntrack();
       final snap = await _fw!.snapshot();
       snapshot = _bindSnapshot(snap);
       _lastSnapshotFp = _snapshotFingerprint(snapshot!);
       _lightRefreshStreak = 0;
+      _resetWanSpeed();
+      _updateWanSpeed(snapshot!);
       _primeHitBaseline(snapshot!);
       health = HealthState.healthy;
       healthDetail = _uptimeDetail(snapshot);
@@ -289,9 +413,12 @@ class AppController extends ChangeNotifier {
     await _session?.close();
     _session = null;
     _fw = null;
+    _ct = null;
     snapshot = null;
     _lastSnapshotFp = null;
     _hitMonitor.reset();
+    _resetWanSpeed();
+    _clearConntrack();
     health = HealthState.unknown;
     healthDetail = null;
     healthFailStreak = 0;
@@ -316,6 +443,70 @@ class AppController extends ChangeNotifier {
     } catch (e) {
       lastError = '$e';
       log('[ERR] $e');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /// 读取现网规则的 `iptables -S` 参数体，供编辑对话框使用。
+  Future<String> fetchLiveRuleArgs(LiveRule rule) async {
+    if (!await ensureConnected()) {
+      throw Exception('未连接路由器');
+    }
+    return _fw!.fetchRuleArgs(rule.chain, rule.lineNumber);
+  }
+
+  /// 按行号删除现网规则（仅运行时；防火墙重载可能恢复）。
+  Future<bool> deleteLiveRule(LiveRule rule) async {
+    if (!await ensureConnected()) return false;
+    setBusy(true, '正在删除 ${rule.chain} #${rule.lineNumber} …');
+    try {
+      await _fw!.deleteLiveRule(rule.chain, rule.lineNumber);
+      log('[OK] 已删除 ${rule.chain} #${rule.lineNumber}  ${rule.target} ${rule.source}→${rule.destination}');
+      await refreshSnapshot(silent: true, force: true);
+      return true;
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] 删除规则失败：$e');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /// 按行号替换现网规则参数（完整 `iptables -R` 参数体）。
+  Future<bool> replaceLiveRule(LiveRule rule, String args) async {
+    if (!await ensureConnected()) return false;
+    setBusy(true, '正在修改 ${rule.chain} #${rule.lineNumber} …');
+    try {
+      await _fw!.replaceLiveRule(rule.chain, rule.lineNumber, args);
+      log('[OK] 已修改 ${rule.chain} #${rule.lineNumber}\n  iptables -R ${rule.chain} ${rule.lineNumber} $args');
+      await refreshSnapshot(silent: true, force: true);
+      return true;
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] 修改规则失败：$e');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /// 在指定链新增一条运行时规则。[append]=false 插到链首，true 追加到链尾。
+  Future<bool> insertLiveRule(String chain, String args, {bool append = false}) async {
+    if (!await ensureConnected()) return false;
+    setBusy(true, append ? '正在追加到 $chain …' : '正在插入 $chain 链首 …');
+    try {
+      await _fw!.insertLiveRule(chain, args, append: append);
+      final op = append ? '-A' : '-I';
+      final pos = append ? '' : ' 1';
+      log('[OK] 已新增规则\n  iptables $op $chain$pos $args');
+      await refreshSnapshot(silent: true, force: true);
+      return true;
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] 新增规则失败：$e');
+      return false;
     } finally {
       setBusy(false);
     }
@@ -425,16 +616,52 @@ class AppController extends ChangeNotifier {
     _autoRefreshTimer = Timer.periodic(autoRefreshInterval, (_) {
       unawaited(refreshSnapshot(silent: true, force: false));
     });
+    _wanProbeTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      unawaited(_probePublicOnline());
+    });
+    unawaited(_probePublicOnline());
   }
 
   void _stopMonitors() {
     _autoRefreshTimer?.cancel();
     _autoRefreshTimer = null;
+    _wanProbeTimer?.cancel();
+    _wanProbeTimer = null;
+  }
+
+  /// 探测路由器能否访问公网（ping 阿里 DNS，约每 5 秒），写入 24h 历史。
+  Future<void> _probePublicOnline() async {
+    if (_wanProbeInFlight || !connected || _fw == null || busy || _reconnectInFlight) {
+      return;
+    }
+    _wanProbeInFlight = true;
+    try {
+      final r = await _session!.run(
+        r'ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1; echo $?',
+        silent: !logRemoteCommands,
+        timeout: const Duration(seconds: 6),
+      );
+      final code = r.combined.trim().split(RegExp(r'\s+')).last;
+      final online = code == '0';
+      lastPublicOnline = online;
+      wanUptime.record(DateTime.now(), online: online);
+      unawaited(wanUptime.save());
+      wanUptimeTick.bump();
+      _emitWan();
+    } catch (_) {
+      lastPublicOnline = false;
+      wanUptime.record(DateTime.now(), online: false);
+      unawaited(wanUptime.save());
+      wanUptimeTick.bump();
+      _emitWan();
+    } finally {
+      _wanProbeInFlight = false;
+    }
   }
 
   /// 规则内容指纹（忽略 takenAt）：未变则跳过整树 rebuild。
   static String _snapshotFingerprint(Snapshot s) {
-    final b = StringBuffer('${s.rules.length}');
+    final b = StringBuffer('${s.rules.length}|${s.chains.join(',')}');
     for (final r in s.rules) {
       b.write('|${r.chain}:${r.lineNumber}:${r.target}:${r.source}:${r.destination}:${r.packets}:${r.bytes}');
     }
@@ -463,6 +690,7 @@ class AppController extends ChangeNotifier {
       await s.connect();
       _session = s;
       _fw = FirewallService(s);
+      _ct = ConntrackService(s);
       health = HealthState.healthy;
       healthDetail = _uptimeDetail(snapshot, fallback: '重连成功');
       healthFailStreak = 0;
@@ -478,10 +706,51 @@ class AppController extends ChangeNotifier {
       log('[HEALTH] 重连失败：$e');
       _session = null;
       _fw = null;
+      _ct = null;
       _lastSnapshotFp = null;
+      _clearConntrack();
     } finally {
       _reconnectInFlight = false;
       _emitSession();
+    }
+  }
+
+  /// 手动/按需拉取连接跟踪表（只读）。
+  Future<void> refreshConntrack({bool silent = false}) async {
+    if (_conntrackInFlight) return;
+    if (!connected || _ct == null) {
+      if (!silent && !await ensureConnected()) return;
+      if (_ct == null && _session != null) _ct = ConntrackService(_session!);
+      if (_ct == null) return;
+    }
+    _conntrackInFlight = true;
+    conntrackLoading = true;
+    lastConntrackError = null;
+    _emitConntrack();
+    try {
+      final snap = await _ct!.fetch(silent: silent && !logRemoteCommands);
+      conntrack = snap;
+      conntrackStats = ConntrackService.summarize(
+        snap.entries,
+        count: snap.count,
+        max: snap.max,
+      );
+      if (!silent) {
+        log('[OK] 连接跟踪已更新（${snap.count}/${snap.max}，解析 ${snap.entries.length} 条）。');
+      }
+    } catch (e) {
+      lastConntrackError = '$e';
+      if (!silent) {
+        lastError = '$e';
+        log('[ERR] 连接跟踪读取失败：$e');
+        _emitSession();
+      } else {
+        log('[SYNC] 连接跟踪刷新失败：$e');
+      }
+    } finally {
+      conntrackLoading = false;
+      _conntrackInFlight = false;
+      _emitConntrack();
     }
   }
 
@@ -512,7 +781,11 @@ class AppController extends ChangeNotifier {
       // 自动刷新默认走轻量快照；每 N 次夹一次全量，避免型号/ARP 长期过期
       final useLight = silent && !force && snapshot != null &&
           _lightRefreshStreak < _fullRefreshEvery;
-      final s = await _fw!.snapshot(light: useLight, silent: silent);
+      // UI 仍 silent（不 busy / 不写 [OK]），但动态日志页要求输出命令与结果。
+      final s = await _fw!.snapshot(
+        light: useLight,
+        silent: silent && !logRemoteCommands,
+      );
       if (useLight) {
         _lightRefreshStreak += 1;
       } else {
@@ -520,6 +793,7 @@ class AppController extends ChangeNotifier {
       }
       snapshot = _bindSnapshot(s, prev: snapshot);
       lastAutoRefreshAt = DateTime.now();
+      _updateWanSpeed(snapshot!);
 
       // 刷新成功即视为会话健康；详情改为开机时长（不再显示「会话已建立」）
       final nextDetail = _uptimeDetail(snapshot);
@@ -542,7 +816,9 @@ class AppController extends ChangeNotifier {
       final contentChanged = fp != _lastSnapshotFp;
       _lastSnapshotFp = fp;
 
-      if (!silent) log('[OK] 快照已更新（${s.rules.length} 条规则）。');
+      if (!silent) {
+        log('[OK] 快照已更新（${s.rules.length} 条规则）。');
+      }
 
       // 命中增量 → 系统通知（后台隐藏窗口时也能提醒）
       if (contentChanged) unawaited(_emitHitNotifications(snapshot!));
@@ -868,32 +1144,6 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> importFirewallUser(String text) async {
-    // 捕获 FORWARD/INPUT 与 -s/-d，但只按 IP 去重导入；INPUT 阻断已废弃。
-    final re = RegExp(r'iptables -I (?:FORWARD|INPUT) 1 -(?:s|d) (\d+\.\d+\.\d+\.\d+)');
-    final map = <String, BlockTarget>{};
-    for (final m in re.allMatches(text)) {
-      final ip = m.group(1)!;
-      map.putIfAbsent(
-        ip,
-        () => BlockTarget(ip: ip, note: '从 firewall.user 导入'),
-      );
-    }
-    var added = 0;
-    for (final t in map.values) {
-      if (!targets.any((e) => e.ip == t.ip)) {
-        targets.add(t);
-        added++;
-      }
-    }
-    await persist();
-    log('[IMPORT] 从 firewall.user 解析出 ${map.length} 个目标（新增 $added）。');
-    _emitTargets();
-    if (added > 0) {
-      await _syncAfterListChange(reason: '导入现网规则（+$added）');
-    }
-  }
-
   // ------------------------------------------------------------------ 命中通知
 
   Map<String, int> _enabledHitMap(Snapshot snap) {
@@ -901,6 +1151,11 @@ class AppController extends ChangeNotifier {
     for (final t in targets) {
       if (!t.enabled) continue;
       map[t.ip] = snap.hitPackets(t.ip);
+    }
+    for (final t in domains) {
+      if (!t.enabled) continue;
+      final name = DomainStringRules.normalize(t.domain);
+      map[name] = DomainStringRules.hitPackets(snap, t);
     }
     return map;
   }
@@ -910,6 +1165,11 @@ class AppController extends ChangeNotifier {
     for (final t in targets) {
       if (!t.enabled) continue;
       if (t.note.trim().isNotEmpty) map[t.ip] = t.note.trim();
+    }
+    for (final t in domains) {
+      if (!t.enabled) continue;
+      final name = DomainStringRules.normalize(t.domain);
+      if (t.note.trim().isNotEmpty) map[name] = t.note.trim();
     }
     return map;
   }
@@ -933,6 +1193,7 @@ class AppController extends ChangeNotifier {
   }
 
   // ------------------------------------------------------------------ 辅助
+
 
   void setBusy(bool v, [String? msg]) {
     final wasBusy = busy;
@@ -979,6 +1240,9 @@ class AppController extends ChangeNotifier {
     snapshotTick.dispose();
     targetsTick.dispose();
     logTick.dispose();
+    wanTick.dispose();
+    wanUptimeTick.dispose();
+    conntrackTick.dispose();
     unawaited(_session?.close());
     super.dispose();
   }

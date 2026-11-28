@@ -12,6 +12,7 @@ library;
 import '../models/models.dart';
 import '../core/remote_session.dart';
 import 'domain_string_rules.dart';
+import 'iptables_rule_edit.dart';
 
 class FirewallService {
   FirewallService(this.session, {this.marker = 'xrf'});
@@ -35,6 +36,10 @@ class FirewallService {
     final raw = await session.run(cmd, silent: silent, timeout: const Duration(seconds: 25));
     final parts = _splitMarked(raw.combined);
 
+    final wan = parseWanStats(parts['WAN'] ?? '');
+
+    final parsed = parseIptables(parts['RULES'] ?? '');
+
     if (light) {
       return Snapshot(
         host: '',
@@ -42,11 +47,17 @@ class FirewallService {
         takenAt: DateTime.now(),
         kernel: '',
         model: '',
-        rules: parseRules(parts['RULES'] ?? ''),
+        rules: parsed.rules,
+        chains: parsed.chains,
         firewallUser: parts['FWU'] ?? '',
         arpTable: '',
         interfaces: '',
         uptimeSeconds: parseUptime(parts['UPTIME'] ?? ''),
+        serialNumber: '',
+        wanIface: wan?.iface ?? '',
+        wanIp: wan?.ip ?? '',
+        wanRxBytes: wan?.rxBytes ?? 0,
+        wanTxBytes: wan?.txBytes ?? 0,
       );
     }
 
@@ -56,17 +67,24 @@ class FirewallService {
       takenAt: DateTime.now(),
       kernel: (parts['KERNEL'] ?? '').trim(),
       model: _formatModel(parts['MODEL'] ?? ''),
-      rules: parseRules(parts['RULES'] ?? ''),
+      rules: parsed.rules,
+      chains: parsed.chains,
       firewallUser: parts['FWU'] ?? '',
       arpTable: (parts['ARP'] ?? '').trim(),
       interfaces: (parts['IFACE'] ?? '').trim(),
       uptimeSeconds: parseUptime(parts['UPTIME'] ?? ''),
+      serialNumber: _formatSerial(parts['SN'] ?? ''),
+      wanIface: wan?.iface ?? '',
+      wanIp: wan?.ip ?? '',
+      wanRxBytes: wan?.rxBytes ?? 0,
+      wanTxBytes: wan?.txBytes ?? 0,
     );
   }
 
-  /// 轻量刷新只拉规则计数与 uptime；firewall.user 变化不频繁，由全量/业务操作刷新。
+  /// 轻量刷新：规则计数 + uptime + WAN 字节计数。
   String _lightSnapshotCmd() =>
       'echo __WB_UPTIME__; cat /proc/uptime 2>/dev/null; '
+      'echo __WB_WAN__; ip route get 1.1.1.1 2>/dev/null; echo ---NETDEV---; cat /proc/net/dev 2>/dev/null; '
       'echo __WB_RULES__; iptables -L -n -v -x --line-numbers 2>/dev/null; '
       'echo __WB_END__';
 
@@ -78,11 +96,158 @@ class FirewallService {
       r"cat /tmp/sysinfo/model;"
       r"tr -d '\000' </proc/device-tree/model;"
       r"uci -q get misc.hardware.model; "
+      'echo __WB_SN__; '
+      r"(nvram get sn 2>/dev/null; nvram get SN 2>/dev/null; cat /proc/xiaoqiang/sn 2>/dev/null; uci -q get xiaoqiang.common.SN) | awk 'NF{print; exit}'; "
       'echo __WB_RULES__; iptables -L -n -v -x --line-numbers 2>/dev/null; '
       'echo __WB_FWU__; cat $firewallUserPath 2>/dev/null; '
       'echo __WB_ARP__; ip neigh 2>/dev/null || cat /proc/net/arp 2>/dev/null; '
       'echo __WB_IFACE__; ip -4 addr 2>/dev/null | grep -E "inet |^[0-9]+:" || ifconfig 2>/dev/null; '
+      'echo __WB_WAN__; ip route get 1.1.1.1 2>/dev/null; echo ---NETDEV---; cat /proc/net/dev 2>/dev/null; '
       'echo __WB_END__';
+
+  /// 从默认路由 + `/proc/net/dev` 解析 WAN 口累计收发字节与源 IP。
+  static ({String iface, String ip, int rxBytes, int txBytes})? parseWanStats(String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) return null;
+
+    final routeLine = RegExp(r'\bdev\s+(\S+)').firstMatch(text);
+    var iface = routeLine?.group(1)?.trim() ?? '';
+    final ip = RegExp(r'\bsrc\s+(\d+\.\d+\.\d+\.\d+)').firstMatch(text)?.group(1)?.trim() ?? '';
+    final lines = text.split(RegExp(r'\r?\n'));
+    if (iface.isEmpty) {
+      for (final c in const ['pppoe-wan', 'eth1', 'wan', 'eth0.2', 'eth0.1']) {
+        final hit = lines.any((l) => l.trimLeft().startsWith('$c:'));
+        if (hit) {
+          iface = c;
+          break;
+        }
+      }
+    }
+    if (iface.isEmpty) return null;
+
+    String? counters;
+    for (final line in lines) {
+      final trimmed = line.trimLeft();
+      if (!trimmed.startsWith('$iface:')) continue;
+      counters = trimmed.substring(iface.length + 1).trim();
+      break;
+    }
+    if (counters == null || counters.isEmpty) return null;
+    final fields = counters.split(RegExp(r'\s+'));
+    if (fields.length < 9) return null;
+    final rx = int.tryParse(fields[0]);
+    final tx = int.tryParse(fields[8]);
+    if (rx == null || tx == null || rx < 0 || tx < 0) return null;
+    return (iface: iface, ip: ip, rxBytes: rx, txBytes: tx);
+  }
+
+  /// 统计局域网在线设备数（邻居表中非 FAILED/INCOMPLETE/NOARP）。
+  static int countOnlineDevices(String arpTable) {
+    final seen = <String>{};
+    for (final n in parseArpNeighbors(arpTable)) {
+      if (!n.isOnline) continue;
+      if (n.zone == ArpZone.wan) continue;
+      seen.add(n.ip);
+    }
+    return seen.length;
+  }
+
+  /// 解析 `ip neigh` 或 `/proc/net/arp`，并按网口/状态分区。
+  static List<ArpNeighbor> parseArpNeighbors(String arpTable) {
+    final out = <ArpNeighbor>[];
+    for (final raw in arpTable.split(RegExp(r'\r?\n'))) {
+      final line = raw.trim();
+      if (line.isEmpty) continue;
+      final low = line.toLowerCase();
+      if (low.startsWith('ip ') || low.startsWith('ip	')) continue;
+
+      final ip = RegExp(r'(\d+\.\d+\.\d+\.\d+)').firstMatch(line)?.group(1);
+      if (ip == null || ip.endsWith('.255') || ip.endsWith('.0')) continue;
+
+      String iface = '';
+      String mac = '';
+      String state = '';
+
+      // `ip neigh`: 192.168.31.2 dev br-lan lladdr aa:bb:cc:dd:ee:01 REACHABLE
+      final neighDev = RegExp(r'\bdev\s+(\S+)', caseSensitive: false).firstMatch(line);
+      if (neighDev != null) {
+        iface = neighDev.group(1) ?? '';
+        final ll = RegExp(
+          r'\blladdr\s+(([0-9a-f]{2}:){5}[0-9a-f]{2})',
+          caseSensitive: false,
+        ).firstMatch(line);
+        mac = (ll?.group(1) ?? '').toLowerCase();
+        final st = RegExp(
+          r'\b(REACHABLE|STALE|DELAY|PROBE|FAILED|INCOMPLETE|PERMANENT|NOARP|NONE)\b',
+          caseSensitive: false,
+        ).firstMatch(line);
+        state = (st?.group(1) ?? '').toUpperCase();
+      } else {
+        // `/proc/net/arp`: IP HW type Flags HW address Mask Device
+        final parts = line.split(RegExp(r'\s+'));
+        if (parts.length >= 6) {
+          final flags = parts[2].toLowerCase();
+          mac = parts[3].toLowerCase();
+          iface = parts[5];
+          if (flags == '0x0') {
+            state = 'INCOMPLETE';
+          } else if (flags.contains('0x2') || flags.contains('0x6')) {
+            state = 'REACHABLE';
+          } else {
+            state = flags;
+          }
+        } else {
+          continue;
+        }
+      }
+
+      final zeroMac = mac.isEmpty ||
+          mac == '00:00:00:00:00:00' ||
+          mac == '(incomplete)' ||
+          mac == '*';
+      final failed = state == 'FAILED' ||
+          state == 'INCOMPLETE' ||
+          state == 'NOARP' ||
+          state == 'NONE' ||
+          zeroMac;
+
+      final zone = failed
+          ? ArpZone.failed
+          : (_isWanIface(iface)
+              ? ArpZone.wan
+              : (_isLanIface(iface) ? ArpZone.lan : ArpZone.other));
+
+      out.add(ArpNeighbor(
+        ip: ip,
+        iface: iface,
+        mac: zeroMac ? '' : mac,
+        state: state.isEmpty ? (failed ? 'FAILED' : 'UNKNOWN') : state,
+        zone: zone,
+        raw: line,
+      ));
+    }
+    return out;
+  }
+
+  static bool _isWanIface(String iface) {
+    final i = iface.toLowerCase();
+    if (i.isEmpty) return false;
+    if (i == 'eth1' || i == 'wan' || i == 'eth0.2') return true;
+    if (i.startsWith('pppoe') || i.startsWith('wan')) return true;
+    return false;
+  }
+
+  static bool _isLanIface(String iface) {
+    final i = iface.toLowerCase();
+    if (i.isEmpty) return false;
+    if (i == 'br-lan' || i == 'br0' || i == 'lan' || i == 'eth0.1') return true;
+    if (i.startsWith('br-lan') || i.startsWith('lan')) return true;
+    if (i.startsWith('wl') || i.startsWith('wlan') || i.startsWith('ra') || i.startsWith('ap')) {
+      return true;
+    }
+    if (i.startsWith('ath') || i.startsWith('rax') || i.startsWith('rai')) return true;
+    return false;
+  }
 
   /// 解析 `/proc/uptime` 首字段（秒）。
   static int parseUptime(String raw) {
@@ -105,6 +270,17 @@ class FirewallService {
       markers[tag] = text.substring(start, end).trim();
     }
     return markers;
+  }
+
+  /// 整理 SN：取首个非空有效行。
+  static String _formatSerial(String raw) {
+    for (final line in raw.split(RegExp(r'[\r\n]+'))) {
+      final v = line.trim();
+      if (v.isEmpty) continue;
+      if (_looksLikeShellEcho(v)) continue;
+      return v;
+    }
+    return '';
   }
 
   /// 整理型号采集输出：去空、去重、过滤命令回显碎片、用 · 连接。
@@ -143,8 +319,11 @@ class FirewallService {
   ///
   /// 列序：`num pkts bytes target prot opt in out source destination [extra...]`
   /// 其中 `num` 仅在 `--line-numbers` 下出现，计数列可能带 K/M/G 单位。
-  static List<LiveRule> parseRules(String text) {
+  /// [chains] 含全部链名（含空链）。
+  static ({List<LiveRule> rules, List<String> chains}) parseIptables(String text) {
     final rules = <LiveRule>[];
+    final chains = <String>[];
+    final seen = <String>{};
     String? chain;
     for (final rawLine in text.split('\n')) {
       final line = rawLine.trim();
@@ -152,6 +331,7 @@ class FirewallService {
       final chainMatch = RegExp(r'^Chain (\S+)').firstMatch(line);
       if (chainMatch != null) {
         chain = chainMatch.group(1);
+        if (chain != null && seen.add(chain)) chains.add(chain);
         continue;
       }
       if (chain == null) continue;
@@ -182,7 +362,91 @@ class FirewallService {
         raw: '$prot $opt in=$inIface out=$outIface $src -> $dst $extra'.trim(),
       ));
     }
-    return rules;
+    return (rules: rules, chains: chains);
+  }
+
+  /// 兼容旧调用：仅返回规则行。
+  static List<LiveRule> parseRules(String text) => parseIptables(text).rules;
+
+  /// 读取某链第 [lineNumber] 条规则的 `iptables -S` 参数体（不含 `-A chain`）。
+  Future<String> fetchRuleArgs(String chain, int lineNumber) async {
+    _assertEditable(chain, lineNumber);
+    final r = await session.run(
+      'iptables -S ${shSingleQuote(chain)} 2>/dev/null',
+      timeout: const Duration(seconds: 15),
+    );
+    final lines = r.combined
+        .split(RegExp(r'\r?\n'))
+        .map((e) => e.trim())
+        .where((e) => e.startsWith('-A '))
+        .toList();
+    if (lineNumber < 1 || lineNumber > lines.length) {
+      throw Exception('链 $chain 不存在第 $lineNumber 条规则（当前 ${lines.length} 条）');
+    }
+    final raw = lines[lineNumber - 1];
+    final prefix = '-A $chain ';
+    if (raw.startsWith(prefix)) return raw.substring(prefix.length).trim();
+    return raw.replaceFirst(RegExp(r'^-A\s+\S+\s*'), '').trim();
+  }
+
+  /// 按行号删除：`iptables -D <chain> <num>`。
+  Future<void> deleteLiveRule(String chain, int lineNumber) async {
+    _assertEditable(chain, lineNumber);
+    final r = await session.run(
+      'iptables -D ${shSingleQuote(chain)} $lineNumber && echo DEL_OK',
+      timeout: const Duration(seconds: 15),
+    );
+    if (!r.combined.contains('DEL_OK')) {
+      throw Exception('删除失败：${r.combined.trim().isEmpty ? r.stderr : r.combined}');
+    }
+  }
+
+  /// 按行号替换：`iptables -R <chain> <num> <args...>`。
+  Future<void> replaceLiveRule(String chain, int lineNumber, String args) async {
+    _assertEditable(chain, lineNumber);
+    final quoted = _quoteRuleArgs(chain, args);
+    final r = await session.run(
+      'iptables -R ${shSingleQuote(chain)} $lineNumber $quoted && echo REP_OK',
+      timeout: const Duration(seconds: 15),
+    );
+    if (!r.combined.contains('REP_OK')) {
+      throw Exception('替换失败：${r.combined.trim().isEmpty ? r.stderr : r.combined}');
+    }
+  }
+
+  /// 新增规则：`append=true` 用 `-A`，否则 `-I <chain> 1` 插到链首。
+  Future<void> insertLiveRule(String chain, String args, {bool append = false}) async {
+    if (!isSafeIptablesName(chain)) {
+      throw Exception('非法链名：$chain');
+    }
+    final quoted = _quoteRuleArgs(chain, args);
+    final cmd = append
+        ? 'iptables -A ${shSingleQuote(chain)} $quoted && echo ADD_OK'
+        : 'iptables -I ${shSingleQuote(chain)} 1 $quoted && echo ADD_OK';
+    final r = await session.run(cmd, timeout: const Duration(seconds: 15));
+    if (!r.combined.contains('ADD_OK')) {
+      throw Exception('新增失败：${r.combined.trim().isEmpty ? r.stderr : r.combined}');
+    }
+  }
+
+  String _quoteRuleArgs(String chain, String args) {
+    final normalized = IptablesRuleSpec.parse(args, chain: chain).toArgs();
+    final err = IptablesRuleSpec.validateArgs(normalized);
+    if (err != null) throw Exception(err);
+    return normalized
+        .split(RegExp(r'\s+'))
+        .where((e) => e.isNotEmpty)
+        .map(shSingleQuote)
+        .join(' ');
+  }
+
+  void _assertEditable(String chain, int lineNumber) {
+    if (!isSafeIptablesName(chain)) {
+      throw Exception('非法链名：$chain');
+    }
+    if (lineNumber < 1) {
+      throw Exception('非法行号：$lineNumber');
+    }
   }
 
   static int _numWithSuffix(String v) {

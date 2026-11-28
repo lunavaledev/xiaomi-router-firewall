@@ -223,7 +223,13 @@ class Snapshot {
     required this.firewallUser,
     required this.arpTable,
     required this.interfaces,
+    this.chains = const [],
     this.uptimeSeconds = 0,
+    this.serialNumber = '',
+    this.wanIface = '',
+    this.wanIp = '',
+    this.wanRxBytes = 0,
+    this.wanTxBytes = 0,
   });
 
   final String host;
@@ -232,12 +238,30 @@ class Snapshot {
   final String kernel;
   final String model;
   final List<LiveRule> rules;
+
+  /// iptables 中出现的全部链名（含空链，如 macfilter_wan）。
+  final List<String> chains;
   final String firewallUser;
   final String arpTable;
   final String interfaces;
 
   /// 路由器开机时长（秒），来自 `/proc/uptime`。
   final int uptimeSeconds;
+
+  /// 设备序列号 SN（全量快照采集）。
+  final String serialNumber;
+
+  /// WAN 口名称（如 eth1 / pppoe-wan）。
+  final String wanIface;
+
+  /// WAN 口 IPv4（默认路由 src）。
+  final String wanIp;
+
+  /// WAN 口累计接收字节（下行）。
+  final int wanRxBytes;
+
+  /// WAN 口累计发送字节（上行）。
+  final int wanTxBytes;
 
   Snapshot copyWith({
     String? host,
@@ -246,10 +270,16 @@ class Snapshot {
     String? kernel,
     String? model,
     List<LiveRule>? rules,
+    List<String>? chains,
     String? firewallUser,
     String? arpTable,
     String? interfaces,
     int? uptimeSeconds,
+    String? serialNumber,
+    String? wanIface,
+    String? wanIp,
+    int? wanRxBytes,
+    int? wanTxBytes,
   }) =>
       Snapshot(
         host: host ?? this.host,
@@ -258,10 +288,16 @@ class Snapshot {
         kernel: kernel ?? this.kernel,
         model: model ?? this.model,
         rules: rules ?? this.rules,
+        chains: chains ?? this.chains,
         firewallUser: firewallUser ?? this.firewallUser,
         arpTable: arpTable ?? this.arpTable,
         interfaces: interfaces ?? this.interfaces,
         uptimeSeconds: uptimeSeconds ?? this.uptimeSeconds,
+        serialNumber: serialNumber ?? this.serialNumber,
+        wanIface: wanIface ?? this.wanIface,
+        wanIp: wanIp ?? this.wanIp,
+        wanRxBytes: wanRxBytes ?? this.wanRxBytes,
+        wanTxBytes: wanTxBytes ?? this.wanTxBytes,
       );
 
   /// 该 IP 是否已在 FORWARD 链被 DROP（源或目的任一方向命中即视为已封禁）。
@@ -298,6 +334,55 @@ class Snapshot {
   }
 }
 
+/// ARP / 邻居表分区（按网口与状态）。
+enum ArpZone {
+  /// 局域网网口，且非失效。
+  lan,
+
+  /// WAN / 上行网口。
+  wan,
+
+  /// FAILED / INCOMPLETE / NOARP / MAC 全 0。
+  failed,
+
+  /// 未能归入以上三类。
+  other,
+}
+
+extension ArpZoneLabel on ArpZone {
+  String get label => switch (this) {
+        ArpZone.lan => '局域网',
+        ArpZone.wan => 'WAN 侧',
+        ArpZone.failed => '失效残留',
+        ArpZone.other => '其他',
+      };
+}
+
+/// 一条 ARP / 邻居表记录。
+class ArpNeighbor {
+  ArpNeighbor({
+    required this.ip,
+    required this.iface,
+    required this.mac,
+    required this.state,
+    required this.zone,
+    required this.raw,
+  });
+
+  final String ip;
+  final String iface;
+  final String mac;
+  final String state;
+  final ArpZone zone;
+  final String raw;
+
+  bool get isOnline =>
+      zone != ArpZone.failed &&
+      state.toUpperCase() != 'FAILED' &&
+      state.toUpperCase() != 'INCOMPLETE' &&
+      state.toUpperCase() != 'NOARP';
+}
+
 /// 封禁项核查结论。
 class AuditItem {
   AuditItem({
@@ -317,6 +402,117 @@ class AuditItem {
   final List<String> issues;
 
   bool get ok => issues.isEmpty;
+}
+
+/// 一条连接跟踪记录（来自 /proc/net/nf_conntrack）。
+class ConntrackEntry {
+  ConntrackEntry({
+    required this.l3Proto,
+    required this.protocol,
+    required this.timeout,
+    required this.state,
+    required this.src,
+    required this.dst,
+    required this.sport,
+    required this.dport,
+    required this.packetsOrig,
+    required this.bytesOrig,
+    required this.replySrc,
+    required this.replyDst,
+    required this.replySport,
+    required this.replyDport,
+    required this.packetsReply,
+    required this.bytesReply,
+    required this.assured,
+    required this.unreplied,
+    required this.mark,
+    required this.raw,
+  });
+
+  final String l3Proto;
+  final String protocol;
+  final int timeout;
+  final String state;
+  final String src;
+  final String dst;
+  final int sport;
+  final int dport;
+  final int packetsOrig;
+  final int bytesOrig;
+  final String replySrc;
+  final String replyDst;
+  final int replySport;
+  final int replyDport;
+  final int packetsReply;
+  final int bytesReply;
+  final bool assured;
+  final bool unreplied;
+  final int mark;
+  final String raw;
+
+  int get packetsTotal => packetsOrig + packetsReply;
+  int get bytesTotal => bytesOrig + bytesReply;
+
+  String get endpointLabel {
+    final left = sport > 0 ? '$src:$sport' : src;
+    final right = dport > 0 ? '$dst:$dport' : dst;
+    return '$left → $right';
+  }
+
+  String get idKey =>
+      '$l3Proto|$protocol|$src|$sport|$dst|$dport|$replySrc|$replySport|$replyDst|$replyDport';
+
+  bool involvesIp(String ip) {
+    final t = ip.trim();
+    if (t.isEmpty) return false;
+    return src == t || dst == t || replySrc == t || replyDst == t;
+  }
+}
+
+/// 连接跟踪快照。
+class ConntrackSnapshot {
+  ConntrackSnapshot({
+    required this.takenAt,
+    required this.entries,
+    required this.count,
+    required this.max,
+  });
+
+  final DateTime takenAt;
+  final List<ConntrackEntry> entries;
+  final int count;
+  final int max;
+}
+
+/// 连接统计摘要。
+class ConntrackStats {
+  ConntrackStats({
+    required this.total,
+    required this.max,
+    required this.tcp,
+    required this.udp,
+    required this.icmp,
+    required this.other,
+    required this.ipv4,
+    required this.ipv6,
+    required this.topSources,
+    required this.topDestinations,
+    required this.byState,
+  });
+
+  final int total;
+  final int max;
+  final int tcp;
+  final int udp;
+  final int icmp;
+  final int other;
+  final int ipv4;
+  final int ipv6;
+  final List<MapEntry<String, int>> topSources;
+  final List<MapEntry<String, int>> topDestinations;
+  final List<MapEntry<String, int>> byState;
+
+  double get usageRatio => max > 0 ? total / max : 0;
 }
 
 /// 操作执行报告。

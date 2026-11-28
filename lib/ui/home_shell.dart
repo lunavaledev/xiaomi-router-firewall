@@ -6,10 +6,15 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/models.dart';
 import '../services/app_controller.dart';
+import 'pages/arp_page.dart';
 import 'pages/block_list_page.dart';
 import 'pages/connection_page.dart';
 import 'pages/basic_info_page.dart';
+import 'pages/conntrack_page.dart';
+import 'pages/logs_page.dart';
 import 'pages/rules_page.dart';
+import 'pages/sn_password_page.dart';
+import 'pages/wan_health_page.dart';
 import 'theme.dart';
 import 'widgets/common.dart';
 
@@ -47,7 +52,12 @@ class _HomeShellState extends State<HomeShell> {
                     children: [
                       BlockListPage(controller: c),
                       RulesPage(controller: c),
+                      ArpPage(controller: c),
+                      ConntrackPage(controller: c, active: _index == 3),
+                      LogsPage(controller: c, active: _index == 4),
+                      WanHealthPage(controller: c),
                       BasicInfoPage(controller: c),
+                      SnPasswordPage(controller: c),
                     ],
                   ),
                 ),
@@ -96,7 +106,12 @@ class _SideNav extends StatelessWidget {
     final items = const [
       (Icons.shield_outlined, '封禁列表'),
       (Icons.dns_outlined, '现网规则'),
+      (Icons.lan_outlined, 'ARP / 接口'),
+      (Icons.hub_outlined, '实时连接'),
+      (Icons.terminal, '运行日志'),
+      (Icons.public_outlined, '公网健康'),
       (Icons.info_outline, '基本信息'),
+      (Icons.lock_outline, '密码推算'),
     ];
     return Container(
       width: AppTokens.sideNavWidth,
@@ -107,11 +122,11 @@ class _SideNav extends StatelessWidget {
           children: [
             const SizedBox(height: 22),
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 18),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
               child: Row(
                 children: [
-                  const AppLogo(size: 36),
-                  const SizedBox(width: 11),
+                  const AppLogo(size: 32),
+                  const SizedBox(width: 9),
                   const Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
@@ -127,7 +142,7 @@ class _SideNav extends StatelessWidget {
                         ),
                         SizedBox(height: 2),
                         Text(
-                          'Xiaomi · iptables',
+                          '小米路由器',
                           style: TextStyle(fontSize: 11, letterSpacing: 0.2, height: 1.2),
                         ),
                       ],
@@ -138,7 +153,7 @@ class _SideNav extends StatelessWidget {
             ),
             const SizedBox(height: 26),
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 18),
+              padding: const EdgeInsets.symmetric(horizontal: 14),
               child: Text(
                 '工作区',
                 style: TextStyle(
@@ -153,7 +168,8 @@ class _SideNav extends StatelessWidget {
             ListenableBuilder(
               listenable: controller.targetsTick,
               builder: (context, _) {
-                final badge = controller.targets.where((e) => e.enabled).length;
+                final badge = controller.targets.where((e) => e.enabled).length +
+                    controller.domains.where((e) => e.enabled).length;
                 return Column(
                   children: [
                     for (var i = 0; i < items.length; i++)
@@ -170,14 +186,8 @@ class _SideNav extends StatelessWidget {
             ),
             const Spacer(),
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 8, 12, 14),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: ListenableBuilder(
-                  listenable: controller.sessionTick,
-                  builder: (context, _) => _ConnectFab(controller: controller),
-                ),
-              ),
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
+              child: _SidebarStatusCard(controller: controller),
             ),
           ],
         ),
@@ -186,74 +196,161 @@ class _SideNav extends StatelessWidget {
   }
 }
 
-/// 侧栏左下角：紧凑连接按钮，点击打开连接弹窗。
-class _ConnectFab extends StatelessWidget {
-  const _ConnectFab({required this.controller});
+/// 侧栏底部：WAN 状态 + 连接入口合并为一块。
+class _SidebarStatusCard extends StatelessWidget {
+  const _SidebarStatusCard({required this.controller});
 
   final AppController controller;
 
   @override
   Widget build(BuildContext context) {
-    final connected = controller.connected;
-    final muted = SemanticColors.muted(context);
-    final scheme = Theme.of(context).colorScheme;
-    final label = connected
-        ? (controller.profile.host.trim().isEmpty ? '已连接' : controller.profile.host)
-        : '连接';
-    final tooltip = connected
-        ? '已连接 ${controller.profile.transport.label} · ${controller.profile.host}（点击管理）'
-        : '连接路由器';
+    return ListenableBuilder(
+      listenable: Listenable.merge([controller.sessionTick, controller.wanTick]),
+      builder: (context, _) {
+        final connected = controller.connected;
+        final muted = SemanticColors.muted(context);
+        final scheme = Theme.of(context).colorScheme;
+        final ok = SemanticColors.ok(context);
+        final border = connected
+            ? ok.withValues(alpha: 0.35)
+            : SemanticColors.border(context);
+        final bg = connected
+            ? ok.withValues(alpha: 0.08)
+            : SemanticColors.surfaceMuted(context);
 
-    return Tooltip(
-      message: tooltip,
-      waitDuration: const Duration(milliseconds: 400),
-      child: Material(
-        color: connected
-            ? SemanticColors.ok(context).withValues(alpha: 0.10)
-            : SemanticColors.surfaceMuted(context),
-        borderRadius: BorderRadius.circular(AppTokens.radiusMd),
-        child: InkWell(
-          borderRadius: BorderRadius.circular(AppTokens.radiusMd),
-          onTap: () => showConnectionDialog(context, controller),
-          child: Container(
-            constraints: const BoxConstraints(maxWidth: 168),
-            padding: const EdgeInsets.fromLTRB(10, 7, 12, 7),
-            decoration: BoxDecoration(
+        final host = controller.profile.host.trim();
+        final connectLabel = connected
+            ? (host.isEmpty ? '已连接' : host)
+            : '连接路由器';
+        final tooltip = connected
+            ? '已连接 ${controller.profile.transport.label} · $host（点击管理）'
+            : '连接路由器';
+
+        final showWan = connected;
+        final iface = controller.wanIface.isEmpty ? 'WAN' : controller.wanIface;
+        final ip = controller.wanIp.trim();
+        final down = controller.wanSpeedReady ? formatRateBps(controller.wanRxBps) : '—';
+        final up = controller.wanSpeedReady ? formatRateBps(controller.wanTxBps) : '—';
+
+        return Tooltip(
+          message: tooltip,
+          waitDuration: const Duration(milliseconds: 400),
+          child: Material(
+            color: bg,
+            borderRadius: BorderRadius.circular(AppTokens.radiusMd),
+            child: InkWell(
               borderRadius: BorderRadius.circular(AppTokens.radiusMd),
-              border: Border.all(
-                color: connected
-                    ? SemanticColors.ok(context).withValues(alpha: 0.35)
-                    : SemanticColors.border(context),
+              onTap: () => showConnectionDialog(context, controller),
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(10, 9, 10, 9),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(AppTokens.radiusMd),
+                  border: Border.all(color: border),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (showWan) ...[
+                      Text(
+                        'WAN · $iface',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: muted,
+                          letterSpacing: 0.2,
+                        ),
+                      ),
+                      if (ip.isNotEmpty) ...[
+                        const SizedBox(height: 4),
+                        Text(
+                          ip,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            fontFamily: 'Menlo',
+                            fontFamilyFallback: ['Consolas', 'Courier New'],
+                            height: 1.2,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 6),
+                      _WanRateRow(label: '上行', value: up),
+                      const SizedBox(height: 4),
+                      _WanRateRow(label: '下行', value: down),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Divider(
+                          height: 1,
+                          thickness: 1,
+                          color: border.withValues(alpha: 0.55),
+                        ),
+                      ),
+                    ],
+                    Row(
+                      children: [
+                        StatusDot(connected: connected),
+                        const SizedBox(width: 8),
+                        Icon(
+                          Icons.settings_ethernet_outlined,
+                          size: 14,
+                          color: connected ? ok : scheme.primary,
+                        ),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            connectLabel,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: connected ? ok : muted,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
               ),
             ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                StatusDot(connected: connected),
-                const SizedBox(width: 8),
-                Icon(
-                  Icons.settings_ethernet_outlined,
-                  size: 14,
-                  color: connected ? SemanticColors.ok(context) : scheme.primary,
-                ),
-                const SizedBox(width: 6),
-                Flexible(
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      color: connected ? SemanticColors.ok(context) : muted,
-                    ),
-                  ),
-                ),
-              ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _WanRateRow extends StatelessWidget {
+  const _WanRateRow({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = SemanticColors.muted(context);
+    return Row(
+      children: [
+        SizedBox(
+          width: 28,
+          child: Text(label, style: TextStyle(fontSize: 11.5, color: muted)),
+        ),
+        Expanded(
+          child: Text(
+            value,
+            textAlign: TextAlign.right,
+            style: const TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              fontFamily: 'Menlo',
+              fontFamilyFallback: ['Consolas', 'Courier New'],
+              height: 1.2,
             ),
           ),
         ),
-      ),
+      ],
     );
   }
 }
@@ -277,7 +374,7 @@ class _NavTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       child: Material(
         color: selected ? scheme.primary.withValues(alpha: 0.10) : Colors.transparent,
         borderRadius: BorderRadius.circular(AppTokens.radiusSm),
@@ -300,15 +397,15 @@ class _NavTile extends StatelessWidget {
                   ),
                 ),
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
                 child: Row(
                   children: [
                     Icon(
                       icon,
-                      size: 17,
+                      size: 16,
                       color: selected ? scheme.primary : SemanticColors.muted(context),
                     ),
-                    const SizedBox(width: 11),
+                    const SizedBox(width: 9),
                     Expanded(
                       child: Text(
                         label,
@@ -415,7 +512,7 @@ class _BottomBar extends StatelessWidget {
               if (controller.snapshot != null) ...[
                 const SizedBox(width: 12),
                 Text(
-                  '快照 ${formatHms(controller.snapshot!.takenAt)} · ${controller.snapshot!.rules.length} 条',
+                  '更新于 ${formatHms(controller.snapshot!.takenAt)} · ${controller.snapshot!.rules.length} 条',
                   style: TextStyle(fontSize: 11.5, color: muted),
                 ),
               ],

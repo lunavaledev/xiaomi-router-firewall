@@ -1,6 +1,7 @@
 /// 通用小组件：状态徽标、分区卡片、空状态、表格拉伸、时间格式。
 library;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../theme.dart';
@@ -14,6 +15,15 @@ String formatYmdHms(DateTime d) =>
     '${d.year}-${_pad2(d.month)}-${_pad2(d.day)} ${formatHms(d)}';
 
 String _pad2(int v) => v.toString().padLeft(2, '0');
+
+/// 网速展示：B/s · KB/s · MB/s · GB/s。
+String formatRateBps(double bps) {
+  final v = bps.isFinite && bps > 0 ? bps : 0.0;
+  if (v < 1000) return '${v.toStringAsFixed(0)} B/s';
+  if (v < 1000 * 1000) return '${(v / 1000).toStringAsFixed(1)} KB/s';
+  if (v < 1000 * 1000 * 1000) return '${(v / (1000 * 1000)).toStringAsFixed(2)} MB/s';
+  return '${(v / (1000 * 1000 * 1000)).toStringAsFixed(2)} GB/s';
+}
 
 /// 品牌 Logo 资源路径（与系统 AppIcon 同源）。
 const String kAppLogoAsset = 'assets/brand/app_logo.png';
@@ -327,11 +337,34 @@ class MonoBlock extends StatelessWidget {
 
 /// 键值信息行，用于基本信息等只读展示。
 class InfoRow extends StatelessWidget {
-  const InfoRow({super.key, required this.label, required this.value, this.mono = false});
+  const InfoRow({
+    super.key,
+    required this.label,
+    required this.value,
+    this.mono = false,
+    this.copyable = false,
+  });
 
   final String label;
   final String value;
   final bool mono;
+  final bool copyable;
+
+  bool get _canCopy {
+    if (!copyable) return false;
+    final v = value.trim();
+    if (v.isEmpty) return false;
+    if (v.startsWith('未能') || v.startsWith('连接后') || v == '—') return false;
+    return true;
+  }
+
+  Future<void> _copy(BuildContext context) async {
+    await Clipboard.setData(ClipboardData(text: value.trim()));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('已复制$label')),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -341,16 +374,33 @@ class InfoRow extends StatelessWidget {
       children: [
         Text(label, style: TextStyle(fontSize: 11.5, color: muted, fontWeight: FontWeight.w600)),
         const SizedBox(height: 4),
-        SelectableText(
-          value,
-          style: TextStyle(
-            fontSize: 12.5,
-            height: 1.5,
-            fontFamily: mono ? 'Menlo' : null,
-            fontFamilyFallback: mono ? const ['Consolas', 'Courier New'] : null,
-          ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: SelectableText(
+                value,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  height: 1.5,
+                  fontFamily: mono ? 'Menlo' : null,
+                  fontFamilyFallback: mono ? const ['Consolas', 'Courier New'] : null,
+                ),
+              ),
+            ),
+            if (_canCopy)
+              IconButton(
+                tooltip: '复制',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                onPressed: () => _copy(context),
+                icon: const Icon(Icons.copy_outlined, size: 15),
+              ),
+          ],
         ),
       ],
     );
   }
 }
+

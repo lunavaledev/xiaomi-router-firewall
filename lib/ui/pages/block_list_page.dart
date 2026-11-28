@@ -37,16 +37,30 @@ class BlockListPage extends StatelessWidget {
     final c = controller;
     final snap = c.snapshot;
     final targets = c.targets;
+    final domains = c.domains;
 
-    final enabled = targets.where((t) => t.enabled).toList();
-    final riskCount = enabled.where((t) {
-      if (snap == null) return false;
-      return !snap.forwardBlocked(t.ip);
-    }).length;
-    // 只统计「我的封禁目标」命中包数（不包括其他 DROP 规则），随自动刷新更新。
+    final enabledIps = targets.where((t) => t.enabled).toList();
+    final enabledDomains = domains.where((t) => t.enabled).toList();
+    final enabledTotal = enabledIps.length + enabledDomains.length;
+    final listTotal = targets.length + domains.length;
+
+    final liveIp = snap == null ? 0 : enabledIps.where((t) => snap.forwardBlocked(t.ip)).length;
+    final liveDomain =
+        snap == null ? 0 : enabledDomains.where((t) => DomainStringRules.fullyLive(snap, t)).length;
+    final persistIp = snap == null ? 0 : enabledIps.where((t) => snap.persisted(t.ip)).length;
+    final persistDomain =
+        snap == null ? 0 : enabledDomains.where((t) => DomainStringRules.fullyPersisted(snap, t)).length;
+
+    final riskCount = snap == null
+        ? 0
+        : enabledIps.where((t) => !snap.forwardBlocked(t.ip)).length +
+            enabledDomains.where((t) => !DomainStringRules.fullyLive(snap, t)).length;
+
+    // IP + 域名命中合计（不含列表外的其他 DROP 规则）。
     final hitTotal = snap == null
         ? 0
-        : enabled.fold<int>(0, (s, t) => s + snap.hitPackets(t.ip));
+        : enabledIps.fold<int>(0, (s, t) => s + snap.hitPackets(t.ip)) +
+            enabledDomains.fold<int>(0, (s, t) => s + DomainStringRules.hitPackets(snap, t));
 
     // 统计 + 列表占上方弹性空间，持久化文件固定贴底，避免中间留白。
     return Padding(
@@ -54,20 +68,20 @@ class BlockListPage extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // 概览：只聚焦我的封禁目标
+          // 概览：IP/域名封禁目标
           Row(
             children: [
               _StatCard(
                 label: '封禁目标',
-                value: '${enabled.length}',
-                unit: '/ ${targets.length} 条',
+                value: '$enabledTotal',
+                unit: '/ $listTotal 条',
                 icon: Icons.block,
                 color: SemanticColors.danger(context),
               ),
               const SizedBox(width: 10),
               _StatCard(
-                label: 'FORWARD 已生效',
-                value: '${snap == null ? 0 : enabled.where((t) => snap.forwardBlocked(t.ip)).length}',
+                label: '已生效',
+                value: '${liveIp + liveDomain}',
                 unit: '条',
                 icon: Icons.swap_horiz,
                 color: SemanticColors.info(context),
@@ -82,8 +96,8 @@ class BlockListPage extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               _StatCard(
-                label: '持久化已写入',
-                value: '${snap == null ? 0 : enabled.where((t) => snap.persisted(t.ip)).length}',
+                label: '已持久化',
+                value: '${persistIp + persistDomain}',
                 unit: '条',
                 icon: Icons.save_outlined,
                 color: SemanticColors.ok(context),
@@ -94,7 +108,7 @@ class BlockListPage extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.only(top: 6),
               child: Text(
-                '命中计数仅统计列表内已启用目标 · 更新于 ${formatHms(snap.takenAt)}'
+                'IP ${enabledIps.length} · 域名 ${enabledDomains.length} · 更新于 ${formatHms(snap.takenAt)}'
                 '${riskCount > 0 ? ' · $riskCount 条待修复' : ''}',
                 style: TextStyle(fontSize: 11.5, color: SemanticColors.muted(context)),
               ),
@@ -104,7 +118,7 @@ class BlockListPage extends StatelessWidget {
               padding: const EdgeInsets.only(top: 8),
               child: _Hint(
                 icon: Icons.info_outline,
-                text: '当前未连接路由器，列表仅保存本地；改列表后会自动尝试连接并下发。',
+                text: '当前未连接，改动先保存在本地；连接后会自动下发。',
                 color: SemanticColors.warn(context),
               ),
             ),
@@ -118,19 +132,19 @@ class BlockListPage extends StatelessWidget {
               // 矮窗口压缩持久化预览，给上方列表留空间。
               final monoMax = MediaQuery.sizeOf(context).height < 760 ? 110.0 : 160.0;
               return SectionCard(
-                title: '持久化文件 /etc/firewall.user',
+                title: '开机持久化',
                 padding: AppTokens.sectionPadding,
                 actions: [
                   OutlinedButton.icon(
                     onPressed: c.busy ? null : () => c.resyncPersistence(),
                     icon: const Icon(Icons.save_alt, size: 16),
-                    label: const Text('仅同步写入'),
+                    label: const Text('同步写入'),
                   ),
                   const SizedBox(width: 8),
                   OutlinedButton.icon(
                     onPressed: c.busy ? null : () => c.reloadFirewall(),
                     icon: const Icon(Icons.restart_alt, size: 16),
-                    label: const Text('重启防火墙校验'),
+                    label: const Text('重新加载'),
                   ),
                 ],
                 child: MonoBlock(
@@ -155,7 +169,9 @@ class BlockListPage extends StatelessWidget {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('清空计数'),
-        content: const Text('将执行 iptables -Z，清空 filter 表全部规则的包数与字节计数。此操作不影响封禁规则本身。'),
+        content: const Text(
+          '将清空当前命中计数，不影响已有封禁规则。',
+        ),
         actions: [
           TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
           FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('清空')),
@@ -196,7 +212,7 @@ class BlockListPage extends StatelessWidget {
     if (!context.mounted) return;
     final skipped = result.duplicateCount + result.existingCount;
     final parts = <String>[
-      '已新增域名 $added 条',
+      '已新增 $added 条',
       if (result.invalidCount > 0) '无效 ${result.invalidCount} 行',
       if (skipped > 0) '跳过重复/已存在 $skipped 条',
     ];
@@ -204,14 +220,14 @@ class BlockListPage extends StatelessWidget {
   }
 
   Future<void> _exportRules(BuildContext context, AppController c) async {
-    if (c.targets.isEmpty) {
+    if (c.targets.isEmpty && c.domains.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('列表为空，无需导出')),
       );
       return;
     }
     try {
-      final text = BlockListRules.encode(c.targets);
+      final text = BlockListRules.encode(c.targets, domains: c.domains);
       final stamp = DateTime.now();
       final name =
           '封禁规则_${stamp.year}${_pad2(stamp.month)}${_pad2(stamp.day)}_${_pad2(stamp.hour)}${_pad2(stamp.minute)}.rules';
@@ -224,7 +240,11 @@ class BlockListPage extends StatelessWidget {
       if (!context.mounted) return;
       if (uri == null) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已导出规则 ${c.targets.length} 条')),
+        SnackBar(
+          content: Text(
+            '已导出 IP ${c.targets.length} / 域名 ${c.domains.length} 条',
+          ),
+        ),
       );
     } catch (e) {
       if (!context.mounted) return;
@@ -246,34 +266,51 @@ class BlockListPage extends StatelessWidget {
       final text = utf8.decode(bytes, allowMalformed: true);
       final parsed = BlockListRules.decode(text);
       if (!context.mounted) return;
-      if (parsed.targets.isEmpty) {
+      if (parsed.targets.isEmpty && parsed.domains.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
               parsed.invalidCount > 0
-                  ? '未解析到有效 IP（无效 ${parsed.invalidCount} 行）'
-                  : '规则文件中没有可导入的 IP',
+                  ? '未解析到有效规则（无效 ${parsed.invalidCount} 行）'
+                  : '规则文件中没有可导入的 IP / 域名',
             ),
           ),
         );
         return;
       }
-      final existing = {for (final t in c.targets) t.ip};
-      final fresh = parsed.targets.where((t) => !existing.contains(t.ip)).toList();
-      final already = parsed.targets.length - fresh.length;
-      if (fresh.isEmpty) {
+
+      final existingIps = {for (final t in c.targets) t.ip};
+      final freshIps = parsed.targets.where((t) => !existingIps.contains(t.ip)).toList();
+      final alreadyIps = parsed.targets.length - freshIps.length;
+
+      final existingDomains = {
+        for (final t in c.domains) DomainStringRules.normalize(t.domain),
+      };
+      final freshDomains = parsed.domains
+          .where((t) => !existingDomains.contains(DomainStringRules.normalize(t.domain)))
+          .toList();
+      final alreadyDomains = parsed.domains.length - freshDomains.length;
+
+      if (freshIps.isEmpty && freshDomains.isEmpty) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('全部已在列表中（${parsed.targets.length} 条）')),
+          SnackBar(
+            content: Text(
+              '全部已在列表中（IP ${parsed.targets.length} / 域名 ${parsed.domains.length}）',
+            ),
+          ),
         );
         return;
       }
-      final added = await c.addTargetsBatch(fresh);
+
+      final addedIps = freshIps.isEmpty ? 0 : await c.addTargetsBatch(freshIps);
+      final addedDomains = freshDomains.isEmpty ? 0 : await c.addDomainsBatch(freshDomains);
       if (!context.mounted) return;
       final parts = <String>[
-        '已导入规则 $added 条',
+        if (addedIps > 0) '导入 IP $addedIps',
+        if (addedDomains > 0) '导入域名 $addedDomains',
         if (parsed.invalidCount > 0) '无效 ${parsed.invalidCount} 行',
         if (parsed.duplicateCount > 0) '文件内重复 ${parsed.duplicateCount}',
-        if (already > 0) '已存在 $already',
+        if (alreadyIps + alreadyDomains > 0) '已存在 ${alreadyIps + alreadyDomains}',
       ];
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(parts.join(' · '))));
     } catch (e) {
@@ -285,39 +322,6 @@ class BlockListPage extends StatelessWidget {
   }
 
   String _pad2(int v) => v.toString().padLeft(2, '0');
-
-  Future<void> _importDialog(BuildContext context, AppController c) async {
-    final ctl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('导入现网防火墙规则'),
-        content: SizedBox(
-          width: 620,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text('粘贴路由器上 cat /etc/firewall.user 的内容，将自动解析其中的 iptables 封禁目标。',
-                  style: TextStyle(fontSize: 12.5)),
-              const SizedBox(height: 12),
-              TextField(
-                controller: ctl,
-                maxLines: 12,
-                style: const TextStyle(fontFamily: 'Menlo', fontSize: 12),
-                decoration: const InputDecoration(hintText: 'iptables -I FORWARD 1 -s 192.168.31.165 -j DROP'),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('取消')),
-          FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('解析导入')),
-        ],
-      ),
-    );
-    if (ok == true) await c.importFirewallUser(ctl.text);
-  }
 }
 
 /// IP / 域名两个列表共用一块弹性高度，用 Tab 切换，避免双 Expanded 挤爆矮窗口。
@@ -333,6 +337,8 @@ class _BlockListsPane extends StatefulWidget {
 
 class _BlockListsPaneState extends State<_BlockListsPane> with SingleTickerProviderStateMixin {
   late final TabController _tabs;
+  final _searchCtl = TextEditingController();
+  String _query = '';
 
   @override
   void initState() {
@@ -346,6 +352,7 @@ class _BlockListsPaneState extends State<_BlockListsPane> with SingleTickerProvi
   @override
   void dispose() {
     _tabs.dispose();
+    _searchCtl.dispose();
     super.dispose();
   }
 
@@ -355,10 +362,23 @@ class _BlockListsPaneState extends State<_BlockListsPane> with SingleTickerProvi
     final c = widget.controller;
     final targets = c.targets;
     final onIp = _tabs.index == 0;
+    final q = _query.trim().toLowerCase();
+    final filteredTargets = q.isEmpty
+        ? targets
+        : targets
+            .where((t) =>
+                t.ip.toLowerCase().contains(q) || t.note.toLowerCase().contains(q))
+            .toList();
+    final filteredDomains = q.isEmpty
+        ? c.domains
+        : c.domains
+            .where((t) =>
+                t.domain.toLowerCase().contains(q) || t.note.toLowerCase().contains(q))
+            .toList();
 
     return SectionCard(
       expand: true,
-      title: onIp ? 'IP 封禁列表' : '域名 string 拦截',
+      title: onIp ? 'IP 封禁列表' : '域名拦截',
       padding: AppTokens.sectionPadding,
       actions: [
         SizedBox(
@@ -375,43 +395,64 @@ class _BlockListsPaneState extends State<_BlockListsPane> with SingleTickerProvi
           ),
         ),
         const SizedBox(width: 10),
-        if (onIp) ...[
+        SizedBox(
+          width: 180,
+          height: 32,
+          child: TextField(
+            controller: _searchCtl,
+            style: const TextStyle(fontSize: 12.5),
+            decoration: InputDecoration(
+              isDense: true,
+              hintText: onIp ? '搜索 IP / 备注' : '搜索域名 / 备注',
+              prefixIcon: const Icon(Icons.search, size: 16),
+              prefixIconConstraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              suffixIcon: q.isEmpty
+                  ? null
+                  : IconButton(
+                      tooltip: '清除',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () {
+                        _searchCtl.clear();
+                        setState(() => _query = '');
+                      },
+                      icon: const Icon(Icons.close, size: 14),
+                    ),
+              contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+            ),
+            onChanged: (v) => setState(() => _query = v),
+          ),
+        ),
+        const SizedBox(width: 10),
+        if (onIp)
           OutlinedButton.icon(
             onPressed: () => host._openAdd(context, c),
             icon: const Icon(Icons.add, size: 16),
             label: const Text('新增'),
-          ),
-          const SizedBox(width: 8),
-          OutlinedButton.icon(
-            onPressed: () => host._exportRules(context, c),
-            icon: const Icon(Icons.upload_file_outlined, size: 16),
-            label: const Text('导出规则'),
-          ),
-          const SizedBox(width: 8),
-          OutlinedButton.icon(
-            onPressed: () => host._importRules(context, c),
-            icon: const Icon(Icons.file_open_outlined, size: 16),
-            label: const Text('导入规则'),
-          ),
-          const SizedBox(width: 8),
-          OutlinedButton.icon(
-            onPressed: () => host._importDialog(context, c),
-            icon: const Icon(Icons.download_outlined, size: 16),
-            label: const Text('导入现网规则'),
-          ),
-          const SizedBox(width: 8),
-          OutlinedButton.icon(
-            onPressed: c.busy || !c.connected ? null : () => host._clearCounters(context, c),
-            icon: const Icon(Icons.restart_alt, size: 16),
-            label: const Text('清空计数'),
-          ),
-        ] else ...[
+          )
+        else
           OutlinedButton.icon(
             onPressed: () => host._openAddDomain(context, c),
             icon: const Icon(Icons.add, size: 16),
-            label: const Text('新增域名'),
+            label: const Text('新增'),
           ),
-        ],
+        const SizedBox(width: 8),
+        OutlinedButton.icon(
+          onPressed: () => host._exportRules(context, c),
+          icon: const Icon(Icons.upload_file_outlined, size: 16),
+          label: const Text('导出规则'),
+        ),
+        const SizedBox(width: 8),
+        OutlinedButton.icon(
+          onPressed: () => host._importRules(context, c),
+          icon: const Icon(Icons.file_open_outlined, size: 16),
+          label: const Text('导入规则'),
+        ),
+        const SizedBox(width: 8),
+        OutlinedButton.icon(
+          onPressed: c.busy || !c.connected ? null : () => host._clearCounters(context, c),
+          icon: const Icon(Icons.restart_alt, size: 16),
+          label: const Text('清空计数'),
+        ),
       ],
       child: TabBarView(
         controller: _tabs,
@@ -420,30 +461,42 @@ class _BlockListsPaneState extends State<_BlockListsPane> with SingleTickerProvi
               ? EmptyState(
                   icon: Icons.shield_outlined,
                   title: '尚未配置封禁目标',
-                  hint: '可新增 IP（支持多行）、导入导出规则，或粘贴现网 firewall.user 规则。',
+                  hint: '新增 IP 或导入规则。',
                   action: OutlinedButton.icon(
                     onPressed: () => c.importKnownTargets(),
                     icon: const Icon(Icons.history, size: 16),
                     label: const Text('导入已核查目标'),
                   ),
                 )
-              : SingleChildScrollView(
-                  child: _TargetTable(controller: c),
-                ),
+              : filteredTargets.isEmpty
+                  ? const EmptyState(
+                      icon: Icons.search_off,
+                      title: '没有匹配的 IP',
+                      hint: '无匹配结果。',
+                    )
+                  : SingleChildScrollView(
+                      child: _TargetTable(controller: c, items: filteredTargets),
+                    ),
           c.domains.isEmpty
               ? EmptyState(
                   icon: Icons.language_outlined,
                   title: '尚未配置域名拦截',
-                  hint: '基于 iptables -m string：DNS / HTTP / HTTPS 均可拦父域及其子域（如 baidu.com → www.baidu.com）。',
+                  hint: '新增域名或导入规则。',
                   action: OutlinedButton.icon(
                     onPressed: () => host._openAddDomain(context, c),
                     icon: const Icon(Icons.add, size: 16),
-                    label: const Text('新增域名'),
+                    label: const Text('新增'),
                   ),
                 )
-              : SingleChildScrollView(
-                  child: _DomainTable(controller: c),
-                ),
+              : filteredDomains.isEmpty
+                  ? const EmptyState(
+                      icon: Icons.search_off,
+                      title: '没有匹配的域名',
+                      hint: '无匹配结果。',
+                    )
+                  : SingleChildScrollView(
+                      child: _DomainTable(controller: c, items: filteredDomains),
+                    ),
         ],
       ),
     );
@@ -569,9 +622,10 @@ class _Hint extends StatelessWidget {
 }
 
 class _TargetTable extends StatelessWidget {
-  const _TargetTable({required this.controller});
+  const _TargetTable({required this.controller, required this.items});
 
   final AppController controller;
+  final List<BlockTarget> items;
 
   @override
   Widget build(BuildContext context) {
@@ -593,13 +647,13 @@ class _TargetTable extends StatelessWidget {
           columns: const [
             DataColumn(label: Text('IP 地址')),
             DataColumn(label: Text('备注')),
-            DataColumn(label: Text('FORWARD')),
+            DataColumn(label: Text('生效')),
             DataColumn(label: Text('持久化')),
             DataColumn(label: Text('命中')),
             DataColumn(label: Text('操作')),
           ],
           rows: [
-            for (final t in c.targets)
+            for (final t in items)
               DataRow(
                 key: ValueKey(t.ip),
                 cells: [
@@ -772,7 +826,7 @@ class _AddTargetsDialogState extends State<_AddTargetsDialog> {
     final r = _parse();
     setState(() {
       _preview =
-          '可新增 ${r.targets.length} 条 · 无效 ${r.invalidCount} · 粘贴内重复 ${r.duplicateCount} · 已存在 ${r.existingCount}';
+          '可新增 ${r.targets.length} 条 · 无效 ${r.invalidCount} · 重复 ${r.duplicateCount} · 已存在 ${r.existingCount}';
     });
   }
 
@@ -788,7 +842,7 @@ class _AddTargetsDialogState extends State<_AddTargetsDialog> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '填写一个或多个 IPv4：每行一个。空行忽略；重复与已在列表中的 IP 会自动跳过。',
+              '每行一个 IP；重复或已存在的会自动跳过。',
               style: TextStyle(fontSize: 12.5, color: muted, height: 1.4),
             ),
             const SizedBox(height: 12),
@@ -937,9 +991,10 @@ class _TargetEditorState extends State<_TargetEditor> {
 }
 
 class _DomainTable extends StatelessWidget {
-  const _DomainTable({required this.controller});
+  const _DomainTable({required this.controller, required this.items});
 
   final AppController controller;
+  final List<DomainBlock> items;
 
   @override
   Widget build(BuildContext context) {
@@ -966,7 +1021,7 @@ class _DomainTable extends StatelessWidget {
             DataColumn(label: Text('操作')),
           ],
           rows: [
-            for (final t in c.domains)
+            for (final t in items)
               DataRow(
                 key: ValueKey(t.domain),
                 cells: [
@@ -1171,7 +1226,7 @@ class _AddDomainsDialogState extends State<_AddDomainsDialog> {
     final r = _parse();
     setState(() {
       _preview =
-          '可新增 ${r.targets.length} 条 · 无效 ${r.invalidCount} · 粘贴内重复 ${r.duplicateCount} · 已存在 ${r.existingCount}';
+          '可新增 ${r.targets.length} 条 · 无效 ${r.invalidCount} · 重复 ${r.duplicateCount} · 已存在 ${r.existingCount}';
     });
   }
 
@@ -1179,7 +1234,7 @@ class _AddDomainsDialogState extends State<_AddDomainsDialog> {
   Widget build(BuildContext context) {
     final muted = SemanticColors.muted(context);
     return AlertDialog(
-      title: const Text('新增域名拦截'),
+      title: const Text('新增'),
       content: SizedBox(
         width: 560,
         child: Column(
@@ -1187,7 +1242,7 @@ class _AddDomainsDialogState extends State<_AddDomainsDialog> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '填写一个或多个域名：每行一个。支持粘贴 https://a.com/path，会自动规范化。',
+              '每行一个域名；也可直接粘贴带 https:// 的网址。',
               style: TextStyle(fontSize: 12.5, color: muted, height: 1.4),
             ),
             const SizedBox(height: 12),
