@@ -1,0 +1,67 @@
+; Inno Setup script for Xiaomi Router Firewall (Windows x64)
+; Built by CI after `flutter build windows --release`.
+;
+; Required defines (passed via /D):
+;   AppVersion   e.g. 1.0.0
+;   SourceDir    absolute path to build\windows\x64\runner\Release
+;   OutputDir    absolute path to dist
+;   OutputBase   e.g. XiaomiRouterFirewall-Setup-x64
+
+#ifndef AppVersion
+  #define AppVersion "1.0.0"
+#endif
+#ifndef SourceDir
+  #define SourceDir "..\..\build\windows\x64\runner\Release"
+#endif
+#ifndef OutputDir
+  #define OutputDir "..\..\dist"
+#endif
+#ifndef OutputBase
+  #define OutputBase "XiaomiRouterFirewall-Setup-x64"
+#endif
+
+#define MyAppName "Xiaomi Firewall Manager"
+#define MyAppNameZh "小米封禁管理"
+#define MyAppPublisher "com.luna"
+#define MyAppExeName "xiaomi_router_firewall.exe"
+
+[Setup]
+AppId={{A5F3C8E1-7B2D-4E9A-9C41-2D8F6B1A0E73}}
+AppName={#MyAppName}
+AppVersion={#AppVersion}
+AppVerName={#MyAppName} {#AppVersion}
+AppPublisher={#MyAppPublisher}
+DefaultDirName={autopf}\{#MyAppName}
+DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=yes
+OutputDir={#OutputDir}
+OutputBaseFilename={#OutputBase}
+SetupIconFile=..\..\windows\runner\resources\app_icon.ico
+Compression=lzma
+SolidCompression=yes
+WizardStyle=modern
+PrivilegesRequired=admin
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+UninstallDisplayIcon={app}\{#MyAppExeName}
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductName={#MyAppName}
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoDescription={#MyAppName} Setup
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+
+[Files]
+Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\{#MyAppNameZh}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Run]
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent

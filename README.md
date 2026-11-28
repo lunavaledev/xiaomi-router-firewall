@@ -32,6 +32,18 @@
 - [Flutter](https://flutter.dev) 3.51+（项目 SDK：`^3.15.0`）
 - 小米路由器已开启 SSH 或 Telnet，并具备可登录的 root 凭据
 
+## 下载安装包
+
+正式版见 [Releases](https://github.com/lunavaledev/xiaomi-router-firewall/releases)：
+
+| 平台 | 产物 |
+| --- | --- |
+| Windows x64 | `XiaomiRouterFirewall-Setup-x64.exe` |
+| macOS Apple Silicon | `XiaomiRouterFirewall-macos-arm64.dmg` |
+| Linux amd64 | `XiaomiRouterFirewall_<version>_amd64.deb` |
+
+> macOS 当前为未公证构建：若系统拦截，可右键应用 →「打开」。
+
 ## 快速开始
 
 ```bash
@@ -52,6 +64,10 @@ lib/
   ui/
     pages/          # 各功能页
     widgets/        # 通用组件与图表
+packaging/
+  windows/          # Inno Setup → setup.exe
+  macos/            # hdiutil → .dmg
+  linux/            # dpkg-deb → .deb
 assets/
   brand/            # 应用图标
   echarts/          # 公网健康图表脚本
