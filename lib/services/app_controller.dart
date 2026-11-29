@@ -2,12 +2,15 @@
 library;
 
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import '../core/network_probe.dart';
 import '../core/remote_session.dart';
 import '../models/models.dart';
+import '../services/app_update_service.dart';
 import '../services/conntrack_service.dart';
 import '../services/domain_string_rules.dart';
 import '../services/firewall_service.dart';
@@ -43,6 +46,29 @@ class AppController extends ChangeNotifier {
 
   /// 连接跟踪（nf_conntrack）只读快照。
   final UiTick conntrackTick = UiTick();
+
+  /// GitHub 版本检查 / 下载进度。
+  final UiTick updateTick = UiTick();
+  final AppUpdateService updater = AppUpdateService();
+  String currentVersion = '';
+  AppRelease? latestRelease;
+  String? updateError;
+  bool checkingUpdate = false;
+  bool downloadingUpdate = false;
+  int updateReceivedBytes = 0;
+  int updateTotalBytes = 0;
+
+  bool get updateAvailable {
+    final latest = latestRelease;
+    if (latest == null || currentVersion.isEmpty) return false;
+    return AppUpdateService.compareVersions(latest.version, currentVersion) > 0;
+  }
+
+  ReleaseAsset? get updateAsset {
+    final latest = latestRelease;
+    if (latest == null) return null;
+    return AppUpdateService.pickAsset(latest.assets);
+  }
 
   // ---- 配置
   ConnectionProfile profile = ConnectionProfile(
@@ -158,10 +184,8 @@ class AppController extends ChangeNotifier {
     domains = state.domains;
     await wanUptime.load();
     wanUptimeTick.bump();
-    if (targets.isEmpty) {
-      targets = FirewallService.knownVerifiedTargets();
-      await persist();
-    }
+    // 本机列表为空时不预填示例目标：优先等连接成功后从路由器
+    // /etc/firewall.user 受管块回填（换机 / 清本地数据场景）。
     // 有保存凭据则启动自动连接；否则仅探测网关
     if (profile.password.trim().isNotEmpty && profile.host.trim().isNotEmpty) {
       unawaited(_bootstrapConnect());
@@ -170,6 +194,7 @@ class AppController extends ChangeNotifier {
     }
     // 提前申请通知权限，避免首次命中时才弹系统对话框
     unawaited(_notifier.ensurePermission());
+    unawaited(checkForUpdate(silent: true));
     _emitSession();
     _emitTargets();
   }
@@ -394,6 +419,7 @@ class AppController extends ChangeNotifier {
       lastHealthAt = DateTime.now();
       healthFailStreak = 0;
       _startMonitors();
+      await _maybeRestoreListFromRouter(snapshot!.firewallUser);
       log('[OK] 已连接并读取防火墙状态，共 ${snap.rules.length} 条规则。');
       _emitSnapshot();
       return true;
@@ -427,6 +453,24 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> ensureConnected() async => connected || await connect();
+
+  /// 本机封禁列表为空时，从路由器 `/etc/firewall.user` 受管块回填。
+  ///
+  /// 覆盖场景：换机、清本地偏好、首次用已配置过的路由器连接。
+  /// 本机已有列表时不覆盖，避免冲掉用户未同步的本地编辑。
+  Future<void> _maybeRestoreListFromRouter(String firewallUser) async {
+    if (targets.isNotEmpty || domains.isNotEmpty) return;
+    final parsed = FirewallService.parsePersistenceConfig(firewallUser);
+    if (parsed.isEmpty) return;
+    targets = parsed.targets;
+    domains = parsed.domains;
+    await persist();
+    _emitTargets();
+    log(
+      '[OK] 已从路由器配置恢复封禁列表：'
+      'IP ${targets.length}、域名 ${domains.length}',
+    );
+  }
 
   // ------------------------------------------------------------------ 自动刷新 / 健康
 
@@ -1129,21 +1173,6 @@ class AppController extends ChangeNotifier {
     await _syncAfterListChange(removedDomains: [t], reason: '移除域名 ${t.domain}');
   }
 
-  Future<void> importKnownTargets() async {
-    var added = 0;
-    for (final t in FirewallService.knownVerifiedTargets()) {
-      if (!targets.any((e) => e.ip == t.ip)) {
-        targets.add(t);
-        added++;
-      }
-    }
-    await persist();
-    _emitTargets();
-    if (added > 0) {
-      await _syncAfterListChange(reason: '导入已核查目标（+$added）');
-    }
-  }
-
   // ------------------------------------------------------------------ 命中通知
 
   Map<String, int> _enabledHitMap(Snapshot snap) {
@@ -1190,6 +1219,78 @@ class AppController extends ChangeNotifier {
       log('[HIT] ${a.body}');
     }
     await _notifier.showHitAlerts(alerts);
+  }
+
+  // ------------------------------------------------------------------ 版本更新
+
+  void _emitUpdate() => updateTick.bump();
+
+  Future<void> checkForUpdate({bool silent = false}) async {
+    if (checkingUpdate || downloadingUpdate) return;
+    checkingUpdate = true;
+    updateError = null;
+    _emitUpdate();
+    try {
+      if (currentVersion.isEmpty) {
+        final info = await PackageInfo.fromPlatform();
+        currentVersion = AppUpdateService.normalizeVersion(
+          info.version.isEmpty ? '0.0.0' : info.version,
+        );
+      }
+      latestRelease = await updater.fetchLatest();
+      if (!silent) {
+        if (updateAvailable) {
+          log('[UPD] 发现新版本 ${latestRelease!.version}（当前 $currentVersion）');
+        } else {
+          log('[UPD] 已是最新版本 $currentVersion');
+        }
+      }
+    } catch (e) {
+      updateError = '$e';
+      if (!silent) log('[UPD] 检查更新失败：$e');
+    } finally {
+      checkingUpdate = false;
+      _emitUpdate();
+    }
+  }
+
+  /// 下载当前系统安装包并拉起安装；成功后退出本进程。
+  Future<void> downloadAndApplyUpdate() async {
+    if (downloadingUpdate) return;
+    final release = latestRelease;
+    final asset = updateAsset;
+    if (release == null || asset == null) {
+      throw StateError('没有适用于当前系统的安装包');
+    }
+    downloadingUpdate = true;
+    updateReceivedBytes = 0;
+    updateTotalBytes = asset.size;
+    updateError = null;
+    _emitUpdate();
+    try {
+      log('[UPD] 开始下载 ${asset.name}');
+      final file = await updater.downloadAsset(
+        asset,
+        onProgress: (received, total) {
+          updateReceivedBytes = received;
+          updateTotalBytes = total;
+          _emitUpdate();
+        },
+      );
+      log('[UPD] 下载完成，正在启动安装');
+      await updater.launchInstaller(file);
+      await Future<void>.delayed(
+        Duration(milliseconds: Platform.isMacOS ? 900 : 400),
+      );
+      exit(0);
+    } catch (e) {
+      updateError = '$e';
+      log('[UPD] 更新失败：$e');
+      rethrow;
+    } finally {
+      downloadingUpdate = false;
+      _emitUpdate();
+    }
   }
 
   // ------------------------------------------------------------------ 辅助
@@ -1243,6 +1344,7 @@ class AppController extends ChangeNotifier {
     wanTick.dispose();
     wanUptimeTick.dispose();
     conntrackTick.dispose();
+    updateTick.dispose();
     unawaited(_session?.close());
     super.dispose();
   }

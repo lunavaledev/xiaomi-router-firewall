@@ -463,9 +463,9 @@ class _BlockListsPaneState extends State<_BlockListsPane> with SingleTickerProvi
                   title: '尚未配置封禁目标',
                   hint: '新增 IP 或导入规则。',
                   action: OutlinedButton.icon(
-                    onPressed: () => c.importKnownTargets(),
-                    icon: const Icon(Icons.history, size: 16),
-                    label: const Text('导入已核查目标'),
+                    onPressed: () => host._openAdd(context, c),
+                    icon: const Icon(Icons.add, size: 16),
+                    label: const Text('新增'),
                   ),
                 )
               : filteredTargets.isEmpty

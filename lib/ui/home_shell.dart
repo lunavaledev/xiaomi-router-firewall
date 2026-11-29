@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../models/models.dart';
 import '../services/app_controller.dart';
+import 'pages/app_update_dialog.dart';
 import 'pages/arp_page.dart';
 import 'pages/block_list_page.dart';
 import 'pages/connection_page.dart';
@@ -166,7 +167,7 @@ class _SideNav extends StatelessWidget {
             ),
             const SizedBox(height: 8),
             ListenableBuilder(
-              listenable: controller.targetsTick,
+              listenable: Listenable.merge([controller.targetsTick, controller.updateTick]),
               builder: (context, _) {
                 final badge = controller.targets.where((e) => e.enabled).length +
                     controller.domains.where((e) => e.enabled).length;
@@ -178,7 +179,11 @@ class _SideNav extends StatelessWidget {
                         label: items[i].$2,
                         selected: index == i,
                         onTap: () => onSelect(i),
-                        badge: i == 0 ? badge : null,
+                        badge: i == 0
+                            ? badge
+                            : i == 6 && controller.updateAvailable
+                                ? 1
+                                : null,
                       ),
                   ],
                 );
@@ -451,7 +456,11 @@ class _BottomBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([controller.sessionTick, controller.snapshotTick]),
+      listenable: Listenable.merge([
+          controller.sessionTick,
+          controller.snapshotTick,
+          controller.updateTick,
+        ]),
       builder: (context, _) {
         final muted = SemanticColors.muted(context);
         final scheme = Theme.of(context).colorScheme;
@@ -506,6 +515,22 @@ class _BottomBar extends StatelessWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 12, color: muted),
+                  ),
+                ),
+              ],
+              if (controller.updateAvailable) ...[
+                const SizedBox(width: 12),
+                TextButton(
+                  onPressed: () => showAppUpdateDialog(context, controller),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 28),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  child: Text(
+                    '有新版本 ${controller.latestRelease?.version ?? ''}',
+                    style: TextStyle(fontSize: 12, color: scheme.primary),
                   ),
                 ),
               ],

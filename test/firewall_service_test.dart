@@ -339,4 +339,58 @@ __WB_END__
       expect(snap.interfaces.contains('192.168.31.1'), isTrue);
     });
   });
+
+  group('规则→配置→回填', () {
+    test('renderPersistenceBlock 再 parsePersistenceConfig 可还原 IP/域名', () {
+      final targets = [
+        BlockTarget(ip: '10.0.0.8', note: '测试 IP', mac: 'aa:bb:cc:dd:ee:01'),
+        BlockTarget(ip: '1.2.3.4', note: '外网', blockInput: true),
+      ];
+      final domains = [
+        DomainBlock(
+          domain: 'example.com',
+          note: '示例域',
+          blockDns: true,
+          blockHttp: true,
+          blockHttps: false,
+        ),
+        DomainBlock(
+          domain: 'only-sni.test',
+          blockDns: false,
+          blockHttp: false,
+          blockHttps: true,
+        ),
+      ];
+      final text = FirewallService.renderPersistenceBlockStatic(
+        targets,
+        domains: domains,
+      );
+      final parsed = FirewallService.parsePersistenceConfig(text);
+      expect(parsed.targets.map((t) => t.ip), ['10.0.0.8', '1.2.3.4']);
+      expect(parsed.targets[0].note, '测试 IP');
+      expect(parsed.targets[0].mac, 'aa:bb:cc:dd:ee:01');
+      expect(parsed.targets[1].blockInput, isTrue);
+      expect(parsed.domains.map((d) => d.domain), ['example.com', 'only-sni.test']);
+      expect(parsed.domains[0].note, '示例域');
+      expect(parsed.domains[0].blockDns, isTrue);
+      expect(parsed.domains[0].blockHttp, isTrue);
+      expect(parsed.domains[0].blockHttps, isFalse);
+      expect(parsed.domains[1].blockDns, isFalse);
+      expect(parsed.domains[1].blockHttp, isFalse);
+      expect(parsed.domains[1].blockHttps, isTrue);
+    });
+
+    test('无受管块时仍可从全文 iptables 行提取 IP', () {
+      const raw = '''
+# manual
+iptables -I FORWARD 1 -s 8.8.8.8 -j DROP
+iptables -I FORWARD 1 -d 8.8.8.8 -j DROP
+iptables -I INPUT 1 -s 8.8.8.8 -j DROP
+''';
+      final parsed = FirewallService.parsePersistenceConfig(raw);
+      expect(parsed.targets.single.ip, '8.8.8.8');
+      expect(parsed.targets.single.blockInput, isTrue);
+      expect(parsed.domains, isEmpty);
+    });
+  });
 }

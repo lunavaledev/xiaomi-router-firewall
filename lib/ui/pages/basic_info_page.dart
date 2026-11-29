@@ -10,6 +10,7 @@ import '../../models/models.dart';
 import '../../services/app_controller.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
+import 'app_update_dialog.dart';
 
 class BasicInfoPage extends StatelessWidget {
   const BasicInfoPage({super.key, required this.controller});
@@ -23,6 +24,7 @@ class BasicInfoPage extends StatelessWidget {
         controller.sessionTick,
         controller.snapshotTick,
         controller.wanTick,
+        controller.updateTick,
       ]),
       builder: (context, _) => _buildBody(context),
     );
@@ -38,6 +40,50 @@ class BasicInfoPage extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          SectionCard(
+            title: '本机软件',
+            actions: [
+              TextButton(
+                onPressed: c.checkingUpdate || c.downloadingUpdate
+                    ? null
+                    : () => showAppUpdateDialog(context, c),
+                child: Text(
+                  c.updateAvailable ? '有新版本' : '检查更新',
+                ),
+              ),
+            ],
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                InfoRow(
+                  label: '当前版本',
+                  value: c.currentVersion.isEmpty ? '读取中…' : c.currentVersion,
+                  mono: true,
+                ),
+                const SizedBox(height: 10),
+                Divider(color: SemanticColors.border(context)),
+                const SizedBox(height: 10),
+                InfoRow(
+                  label: '最新版本',
+                  value: c.latestRelease?.version ??
+                      (c.checkingUpdate
+                          ? '检查中…'
+                          : (c.updateError == null ? '尚未检查' : '检查失败')),
+                  mono: true,
+                ),
+                if (c.updateAvailable) ...[
+                  const SizedBox(height: 10),
+                  Divider(color: SemanticColors.border(context)),
+                  const SizedBox(height: 10),
+                  Text(
+                    '可从 GitHub Releases 在软件内下载并安装更新。',
+                    style: TextStyle(fontSize: 12.5, color: muted),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 10),
           SectionCard(
             title: '硬件与系统',
             child: !c.connected

@@ -7,6 +7,13 @@
 ///  - 持久化：写入 /etc/firewall.user。小米路由器 OpenWrt 的 /etc/init.d/firewall
 ///    在启动与 reload 时会执行该脚本，因此重启后规则仍然生效。
 ///  - 防换 IP：可选 ebtables 三层链路（MAC）过滤（需内核支持 ebtables）。
+///
+/// 规则 → 配置 → 重连恢复：
+///  1. 客户端封禁列表（BlockTarget / DomainBlock）经 apply / syncPersistence
+///     写成 `/etc/firewall.user` 中的 `xrf managed block`（配置侧真相）。
+///  2. 运行时同时插入 iptables（现网规则）；firewall reload / 开机再执行配置块。
+///  3. 换机或本机列表为空时，连接成功后从 firewall.user 受管块解析回填列表，
+///     使「曾经配置过」的路由器能把数据带回客户端。
 library;
 
 import '../models/models.dart';
@@ -616,6 +623,247 @@ class FirewallService {
     return ips;
   }
 
+  /// 从 `/etc/firewall.user` 解析回客户端封禁列表（规则→配置的逆过程）。
+  ///
+  /// 优先解析 `marker managed block`；若无受管块则回退扫描全文中的
+  /// iptables/ebtables IP 规则（兼容手工历史行）。域名仅从受管块的
+  /// `# --- domain …` 段落恢复。
+  static FirewallPersistenceParseResult parsePersistenceConfig(
+    String firewallUserContent, {
+    String marker = 'xrf',
+  }) {
+    final managed = extractManagedBlockBody(firewallUserContent, marker: marker);
+    final body = managed ?? firewallUserContent;
+    final fromManaged = managed != null;
+
+    final ipOrder = <String>[];
+    final ipMap = <String, _ParsedIpDraft>{};
+    final domainOrder = <String>[];
+    final domainMap = <String, _ParsedDomainDraft>{};
+
+    String? currentIp;
+    String? currentDomain;
+
+    void touchIp(String ip, {String? note}) {
+      final key = ip.trim();
+      if (key.isEmpty) return;
+      final draft = ipMap.putIfAbsent(key, () {
+        ipOrder.add(key);
+        return _ParsedIpDraft();
+      });
+      if (note != null && note.trim().isNotEmpty && draft.note.isEmpty) {
+        draft.note = note.trim();
+      }
+    }
+
+    void touchDomain(String domain, {String? note}) {
+      final key = DomainStringRules.normalize(domain);
+      if (key.isEmpty || !DomainStringRules.isValidDomain(key)) return;
+      final draft = domainMap.putIfAbsent(key, () {
+        domainOrder.add(key);
+        return _ParsedDomainDraft();
+      });
+      if (note != null && note.trim().isNotEmpty && draft.note.isEmpty) {
+        draft.note = note.trim();
+      }
+    }
+
+    final ipHeaderRe = RegExp(r'^#\s*---\s*(\d{1,3}(?:\.\d{1,3}){3})\b(?:\s+#\s*(.*))?$');
+    final domainHeaderRe = RegExp(r'^#\s*---\s*domain\s+(\S+)(?:\s+#\s*(.*))?$', caseSensitive: false);
+    final iptablesIpRe = RegExp(
+      r'^\s*iptables\b.*\s-(s|d)\s+(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?\b',
+      caseSensitive: false,
+    );
+    final ebtablesMacRe = RegExp(
+      r'^\s*ebtables\b.*\s-[sd]\s+([0-9a-f:.-]+)\b',
+      caseSensitive: false,
+    );
+    final dnsHexRe = RegExp(r'--hex-string\s+"([^"]+)"', caseSensitive: false);
+    final httpHostRe = RegExp(r'--dport\s+80\b.*--string\s+"([^"]+)"', caseSensitive: false);
+    final httpsSniRe = RegExp(r'--dport\s+443\b.*--string\s+"([^"]+)"', caseSensitive: false);
+
+    for (final raw in body.split(RegExp(r'\r?\n'))) {
+      final line = raw.trimRight();
+      final trimmed = line.trim();
+      if (trimmed.isEmpty) continue;
+
+      final domainHeader = domainHeaderRe.firstMatch(trimmed);
+      if (domainHeader != null) {
+        currentIp = null;
+        final domain = DomainStringRules.normalize(domainHeader.group(1)!);
+        currentDomain = domain;
+        touchDomain(domain, note: domainHeader.group(2));
+        continue;
+      }
+
+      final ipHeader = ipHeaderRe.firstMatch(trimmed);
+      if (ipHeader != null) {
+        currentDomain = null;
+        final ip = ipHeader.group(1)!;
+        currentIp = ip;
+        touchIp(ip, note: ipHeader.group(2));
+        continue;
+      }
+
+      if (trimmed.startsWith('# --- domain-string')) {
+        currentIp = null;
+        currentDomain = null;
+        continue;
+      }
+
+      if (trimmed.startsWith('#')) continue;
+
+      final ipMatch = iptablesIpRe.firstMatch(trimmed);
+      if (ipMatch != null && !trimmed.contains('-m string')) {
+        final ip = ipMatch.group(2)!;
+        touchIp(ip);
+        currentIp ??= ip;
+        currentDomain = null;
+        final draft = ipMap[ip]!;
+        if (RegExp(r'\bINPUT\b').hasMatch(trimmed) &&
+            RegExp(r'\s-s\s+').hasMatch(trimmed)) {
+          draft.blockInput = true;
+        }
+        continue;
+      }
+
+      final macMatch = ebtablesMacRe.firstMatch(trimmed);
+      if (macMatch != null) {
+        final mac = macMatch.group(1)!.trim().toLowerCase();
+        if (currentIp != null) {
+          final draft = ipMap[currentIp]!;
+          if (draft.mac.isEmpty) draft.mac = mac;
+        }
+        continue;
+      }
+
+      // 域名通道：优先挂在当前 domain 段；否则尝试从匹配串反推域名。
+      if (dnsHexRe.hasMatch(trimmed)) {
+        final domain = currentDomain ?? _domainFromDnsHex(dnsHexRe.firstMatch(trimmed)!.group(1)!);
+        if (domain != null) {
+          touchDomain(domain);
+          domainMap[DomainStringRules.normalize(domain)]!.blockDns = true;
+          currentDomain = DomainStringRules.normalize(domain);
+        }
+        continue;
+      }
+      if (httpHostRe.hasMatch(trimmed)) {
+        final needle = httpHostRe.firstMatch(trimmed)!.group(1)!;
+        final domain = currentDomain ?? _domainFromHttpNeedle(needle);
+        if (domain != null) {
+          touchDomain(domain);
+          domainMap[DomainStringRules.normalize(domain)]!.blockHttp = true;
+          currentDomain = DomainStringRules.normalize(domain);
+        }
+        continue;
+      }
+      if (httpsSniRe.hasMatch(trimmed)) {
+        final sni = httpsSniRe.firstMatch(trimmed)!.group(1)!;
+        final domain = currentDomain ?? DomainStringRules.normalize(sni);
+        if (DomainStringRules.isValidDomain(domain)) {
+          touchDomain(domain);
+          domainMap[domain]!.blockHttps = true;
+          currentDomain = domain;
+        }
+        continue;
+      }
+    }
+
+    // 非受管全文回退时，不把偶然 string 规则当成受管域名，除非有 domain 头。
+    final domains = <DomainBlock>[];
+    if (fromManaged) {
+      for (final key in domainOrder) {
+        final d = domainMap[key]!;
+        domains.add(DomainBlock(
+          domain: key,
+          note: d.note,
+          enabled: true,
+          blockDns: d.blockDns,
+          blockHttp: d.blockHttp,
+          blockHttps: d.blockHttps,
+        ));
+      }
+    }
+
+    final targets = <BlockTarget>[
+      for (final key in ipOrder)
+        BlockTarget(
+          ip: key,
+          note: ipMap[key]!.note,
+          mac: ipMap[key]!.mac,
+          blockInput: ipMap[key]!.blockInput,
+          enabled: true,
+        ),
+    ];
+
+    return FirewallPersistenceParseResult(targets: targets, domains: domains);
+  }
+
+  /// 提取受管块正文（不含 begin/end 标记行）；无则返回 null。
+  static String? extractManagedBlockBody(
+    String content, {
+    String marker = 'xrf',
+  }) {
+    final beginTag = '# >>> $marker managed block';
+    final endTag = '# <<< $marker managed block end';
+    final lines = content.split('\n');
+    final out = <String>[];
+    var inside = false;
+    var found = false;
+    for (final line in lines) {
+      if (line.startsWith(beginTag)) {
+        inside = true;
+        found = true;
+        continue;
+      }
+      if (line.startsWith(endTag)) {
+        inside = false;
+        continue;
+      }
+      if (inside) out.add(line);
+    }
+    if (!found) return null;
+    return out.join('\n');
+  }
+
+  static String? _domainFromHttpNeedle(String needle) {
+    var s = needle.trim();
+    if (s.toLowerCase().startsWith('host:')) {
+      s = s.substring(5).trim();
+    } else if (s.startsWith('.')) {
+      s = s.substring(1);
+    }
+    final d = DomainStringRules.normalize(s);
+    return DomainStringRules.isValidDomain(d) ? d : null;
+  }
+
+  static String? _domainFromDnsHex(String hex) {
+    // |076578616d706c6503636f6d| → example.com
+    var s = hex.trim();
+    if (s.startsWith('|')) s = s.substring(1);
+    if (s.endsWith('|')) s = s.substring(0, s.length - 1);
+    if (s.isEmpty || s.length.isOdd) return null;
+    final labels = <String>[];
+    var i = 0;
+    while (i + 2 <= s.length) {
+      final len = int.tryParse(s.substring(i, i + 2), radix: 16);
+      if (len == null || len <= 0) return null;
+      i += 2;
+      if (i + len * 2 > s.length) return null;
+      final bytes = <int>[];
+      for (var b = 0; b < len; b++) {
+        final v = int.tryParse(s.substring(i, i + 2), radix: 16);
+        if (v == null) return null;
+        bytes.add(v);
+        i += 2;
+      }
+      labels.add(String.fromCharCodes(bytes));
+    }
+    if (labels.isEmpty) return null;
+    final d = DomainStringRules.normalize(labels.join('.'));
+    return DomainStringRules.isValidDomain(d) ? d : null;
+  }
+
   /// 剥离受管块后的文件正文（用于识别历史手工规则）。
   String stripManagedBlock(String existing) {
     final beginTag = '# >>> $marker managed block';
@@ -1094,19 +1342,31 @@ class FirewallService {
     }).toList();
   }
 
-  /// 导入「已核查」的三条目标，便于首次使用时快速复现现场。
-  static List<BlockTarget> knownVerifiedTargets() => [
-        BlockTarget(
-          ip: '192.168.31.165',
-          note: 'LAN 疑似目标设备',
-        ),
-        BlockTarget(
-          ip: '192.168.1.165',
-          note: 'eth1 WAN 侧 ARP 条目（FAILED，MAC 全 0，疑为残留）',
-        ),
-        BlockTarget(
-          ip: '165.154.6.81',
-          note: '外网 IP（已封，计数已命中）',
-        ),
-      ];
+}
+
+/// `/etc/firewall.user` 受管配置解析结果（供重连回填客户端列表）。
+class FirewallPersistenceParseResult {
+  const FirewallPersistenceParseResult({
+    required this.targets,
+    required this.domains,
+  });
+
+  final List<BlockTarget> targets;
+  final List<DomainBlock> domains;
+
+  bool get isEmpty => targets.isEmpty && domains.isEmpty;
+  bool get isNotEmpty => !isEmpty;
+}
+
+class _ParsedIpDraft {
+  String note = '';
+  String mac = '';
+  bool blockInput = false;
+}
+
+class _ParsedDomainDraft {
+  String note = '';
+  bool blockDns = false;
+  bool blockHttp = false;
+  bool blockHttps = false;
 }
