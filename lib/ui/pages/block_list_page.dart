@@ -51,10 +51,8 @@ class BlockListPage extends StatelessWidget {
     final persistDomain =
         snap == null ? 0 : enabledDomains.where((t) => DomainStringRules.fullyPersisted(snap, t)).length;
 
-    final riskCount = snap == null
-        ? 0
-        : enabledIps.where((t) => !snap.forwardBlocked(t.ip)).length +
-            enabledDomains.where((t) => !DomainStringRules.fullyLive(snap, t)).length;
+    final gaps = snap == null ? null : c.countHealGaps(snap);
+    final riskCount = gaps == null ? 0 : gaps.liveGaps + gaps.persistGaps;
 
     // IP + 域名命中合计（不含列表外的其他 DROP 规则）。
     final hitTotal = snap == null
@@ -107,10 +105,36 @@ class BlockListPage extends StatelessWidget {
           if (snap != null)
             Padding(
               padding: const EdgeInsets.only(top: 6),
-              child: Text(
-                'IP ${enabledIps.length} · 域名 ${enabledDomains.length} · 更新于 ${formatHms(snap.takenAt)}'
-                '${riskCount > 0 ? ' · $riskCount 条待修复' : ''}',
-                style: TextStyle(fontSize: 11.5, color: SemanticColors.muted(context)),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      'IP ${enabledIps.length} · 域名 ${enabledDomains.length} · 更新于 ${formatHms(snap.takenAt)}'
+                      '${riskCount > 0 ? ' · 待修复 $riskCount' : ''}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11.5, color: SemanticColors.muted(context)),
+                    ),
+                  ),
+                  if (riskCount > 0) ...[
+                    const SizedBox(width: 8),
+                    Tooltip(
+                      message:
+                          '生效缺 ${gaps!.liveGaps} · 持久化缺 ${gaps.persistGaps}',
+                      child: FilledButton.tonalIcon(
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                          textStyle: const TextStyle(fontSize: 12),
+                        ),
+                        onPressed: c.busy || !c.connected ? null : () => c.healAll(),
+                        icon: const Icon(Icons.healing_outlined, size: 15),
+                        label: const Text('一键愈合'),
+                      ),
+                    ),
+                  ],
+                ],
               ),
             ),
           if (!c.connected)
@@ -376,127 +400,153 @@ class _BlockListsPaneState extends State<_BlockListsPane> with SingleTickerProvi
                 t.domain.toLowerCase().contains(q) || t.note.toLowerCase().contains(q))
             .toList();
 
+    final toolbarBtnStyle = OutlinedButton.styleFrom(
+      visualDensity: VisualDensity.compact,
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      textStyle: const TextStyle(fontSize: 12),
+    );
+
+    // 标题独占一行；Tab / 搜索 / 操作拆到下方两行，避免塞进 SectionCard.actions 挤变形。
     return SectionCard(
       expand: true,
       title: onIp ? 'IP 封禁列表' : '域名拦截',
       padding: AppTokens.sectionPadding,
-      actions: [
-        SizedBox(
-          height: 32,
-          child: TabBar(
-            controller: _tabs,
-            isScrollable: true,
-            tabAlignment: TabAlignment.start,
-            labelPadding: const EdgeInsets.symmetric(horizontal: 12),
-            tabs: [
-              Tab(text: 'IP（${targets.length}）'),
-              Tab(text: '域名（${c.domains.length}）'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Align(
+            alignment: Alignment.centerLeft,
+            child: SizedBox(
+              height: 32,
+              child: TabBar(
+                controller: _tabs,
+                isScrollable: true,
+                tabAlignment: TabAlignment.start,
+                labelPadding: const EdgeInsets.symmetric(horizontal: 12),
+                tabs: [
+                  Tab(text: 'IP（${targets.length}）'),
+                  Tab(text: '域名（${c.domains.length}）'),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SizedBox(
+                width: 200,
+                height: 32,
+                child: TextField(
+                  controller: _searchCtl,
+                  style: const TextStyle(fontSize: 12.5),
+                  decoration: InputDecoration(
+                    isDense: true,
+                    hintText: onIp ? '搜索 IP / 备注' : '搜索域名 / 备注',
+                    prefixIcon: const Icon(Icons.search, size: 16),
+                    prefixIconConstraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+                    suffixIcon: q.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: '清除',
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () {
+                              _searchCtl.clear();
+                              setState(() => _query = '');
+                            },
+                            icon: const Icon(Icons.close, size: 14),
+                          ),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+                  ),
+                  onChanged: (v) => setState(() => _query = v),
+                ),
+              ),
+              OutlinedButton.icon(
+                style: toolbarBtnStyle,
+                onPressed: () => onIp
+                    ? host._openAdd(context, c)
+                    : host._openAddDomain(context, c),
+                icon: const Icon(Icons.add, size: 16),
+                label: const Text('新增'),
+              ),
+              OutlinedButton.icon(
+                style: toolbarBtnStyle,
+                onPressed: () => host._exportRules(context, c),
+                icon: const Icon(Icons.upload_file_outlined, size: 16),
+                label: const Text('导出规则'),
+              ),
+              OutlinedButton.icon(
+                style: toolbarBtnStyle,
+                onPressed: () => host._importRules(context, c),
+                icon: const Icon(Icons.file_open_outlined, size: 16),
+                label: const Text('导入规则'),
+              ),
+              OutlinedButton.icon(
+                style: toolbarBtnStyle,
+                onPressed: c.busy || !c.connected ? null : () => c.syncListFromRouter(),
+                icon: const Icon(Icons.cloud_download_outlined, size: 16),
+                label: const Text('从路由器同步'),
+              ),
+              OutlinedButton.icon(
+                style: toolbarBtnStyle,
+                onPressed:
+                    c.busy || !c.connected ? null : () => host._clearCounters(context, c),
+                icon: const Icon(Icons.restart_alt, size: 16),
+                label: const Text('清空计数'),
+              ),
             ],
           ),
-        ),
-        const SizedBox(width: 10),
-        SizedBox(
-          width: 180,
-          height: 32,
-          child: TextField(
-            controller: _searchCtl,
-            style: const TextStyle(fontSize: 12.5),
-            decoration: InputDecoration(
-              isDense: true,
-              hintText: onIp ? '搜索 IP / 备注' : '搜索域名 / 备注',
-              prefixIcon: const Icon(Icons.search, size: 16),
-              prefixIconConstraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-              suffixIcon: q.isEmpty
-                  ? null
-                  : IconButton(
-                      tooltip: '清除',
-                      visualDensity: VisualDensity.compact,
-                      onPressed: () {
-                        _searchCtl.clear();
-                        setState(() => _query = '');
-                      },
-                      icon: const Icon(Icons.close, size: 14),
-                    ),
-              contentPadding: const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
+          const SizedBox(height: 8),
+          Expanded(
+            child: TabBarView(
+              controller: _tabs,
+              children: [
+                targets.isEmpty
+                    ? EmptyState(
+                        icon: Icons.shield_outlined,
+                        title: '尚未配置封禁目标',
+                        hint: '新增 IP 或导入规则。',
+                        action: OutlinedButton.icon(
+                          onPressed: () => host._openAdd(context, c),
+                          icon: const Icon(Icons.add, size: 16),
+                          label: const Text('新增'),
+                        ),
+                      )
+                    : filteredTargets.isEmpty
+                        ? const EmptyState(
+                            icon: Icons.search_off,
+                            title: '没有匹配的 IP',
+                            hint: '无匹配结果。',
+                          )
+                        : SingleChildScrollView(
+                            child: _TargetTable(controller: c, items: filteredTargets),
+                          ),
+                c.domains.isEmpty
+                    ? EmptyState(
+                        icon: Icons.language_outlined,
+                        title: '尚未配置域名拦截',
+                        hint: '新增域名或导入规则。',
+                        action: OutlinedButton.icon(
+                          onPressed: () => host._openAddDomain(context, c),
+                          icon: const Icon(Icons.add, size: 16),
+                          label: const Text('新增'),
+                        ),
+                      )
+                    : filteredDomains.isEmpty
+                        ? const EmptyState(
+                            icon: Icons.search_off,
+                            title: '没有匹配的域名',
+                            hint: '无匹配结果。',
+                          )
+                        : SingleChildScrollView(
+                            child: _DomainTable(controller: c, items: filteredDomains),
+                          ),
+              ],
             ),
-            onChanged: (v) => setState(() => _query = v),
           ),
-        ),
-        const SizedBox(width: 10),
-        if (onIp)
-          OutlinedButton.icon(
-            onPressed: () => host._openAdd(context, c),
-            icon: const Icon(Icons.add, size: 16),
-            label: const Text('新增'),
-          )
-        else
-          OutlinedButton.icon(
-            onPressed: () => host._openAddDomain(context, c),
-            icon: const Icon(Icons.add, size: 16),
-            label: const Text('新增'),
-          ),
-        const SizedBox(width: 8),
-        OutlinedButton.icon(
-          onPressed: () => host._exportRules(context, c),
-          icon: const Icon(Icons.upload_file_outlined, size: 16),
-          label: const Text('导出规则'),
-        ),
-        const SizedBox(width: 8),
-        OutlinedButton.icon(
-          onPressed: () => host._importRules(context, c),
-          icon: const Icon(Icons.file_open_outlined, size: 16),
-          label: const Text('导入规则'),
-        ),
-        const SizedBox(width: 8),
-        OutlinedButton.icon(
-          onPressed: c.busy || !c.connected ? null : () => host._clearCounters(context, c),
-          icon: const Icon(Icons.restart_alt, size: 16),
-          label: const Text('清空计数'),
-        ),
-      ],
-      child: TabBarView(
-        controller: _tabs,
-        children: [
-          targets.isEmpty
-              ? EmptyState(
-                  icon: Icons.shield_outlined,
-                  title: '尚未配置封禁目标',
-                  hint: '新增 IP 或导入规则。',
-                  action: OutlinedButton.icon(
-                    onPressed: () => host._openAdd(context, c),
-                    icon: const Icon(Icons.add, size: 16),
-                    label: const Text('新增'),
-                  ),
-                )
-              : filteredTargets.isEmpty
-                  ? const EmptyState(
-                      icon: Icons.search_off,
-                      title: '没有匹配的 IP',
-                      hint: '无匹配结果。',
-                    )
-                  : SingleChildScrollView(
-                      child: _TargetTable(controller: c, items: filteredTargets),
-                    ),
-          c.domains.isEmpty
-              ? EmptyState(
-                  icon: Icons.language_outlined,
-                  title: '尚未配置域名拦截',
-                  hint: '新增域名或导入规则。',
-                  action: OutlinedButton.icon(
-                    onPressed: () => host._openAddDomain(context, c),
-                    icon: const Icon(Icons.add, size: 16),
-                    label: const Text('新增'),
-                  ),
-                )
-              : filteredDomains.isEmpty
-                  ? const EmptyState(
-                      icon: Icons.search_off,
-                      title: '没有匹配的域名',
-                      hint: '无匹配结果。',
-                    )
-                  : SingleChildScrollView(
-                      child: _DomainTable(controller: c, items: filteredDomains),
-                    ),
         ],
       ),
     );

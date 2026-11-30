@@ -419,7 +419,7 @@ class AppController extends ChangeNotifier {
       lastHealthAt = DateTime.now();
       healthFailStreak = 0;
       _startMonitors();
-      await _maybeRestoreListFromRouter(snapshot!.firewallUser);
+      await _mergeListFromRouter(snapshot!);
       log('[OK] 已连接并读取防火墙状态，共 ${snap.rules.length} 条规则。');
       _emitSnapshot();
       return true;
@@ -454,22 +454,94 @@ class AppController extends ChangeNotifier {
 
   Future<bool> ensureConnected() async => connected || await connect();
 
-  /// 本机封禁列表为空时，从路由器 `/etc/firewall.user` 受管块回填。
+  /// 从路由器配置 + 现网 iptables 合并补齐本机封禁列表（只增不删、不覆盖已有备注）。
   ///
-  /// 覆盖场景：换机、清本地偏好、首次用已配置过的路由器连接。
-  /// 本机已有列表时不覆盖，避免冲掉用户未同步的本地编辑。
-  Future<void> _maybeRestoreListFromRouter(String firewallUser) async {
-    if (targets.isNotEmpty || domains.isNotEmpty) return;
-    final parsed = FirewallService.parsePersistenceConfig(firewallUser);
-    if (parsed.isEmpty) return;
-    targets = parsed.targets;
-    domains = parsed.domains;
-    await persist();
-    _emitTargets();
-    log(
-      '[OK] 已从路由器配置恢复封禁列表：'
-      'IP ${targets.length}、域名 ${domains.length}',
-    );
+  /// 现网规则常比 `/etc/firewall.user` 更全（运行时下发后未完整持久化），
+  /// 因此必须同时解析 Snapshot.rules。
+  Future<({int addedIps, int addedDomains})> _mergeListFromRouter(Snapshot snap) async {
+    final fromFile = FirewallService.parsePersistenceConfig(snap.firewallUser);
+    final fromLive = FirewallService.parseLiveRules(snap.rules);
+    final remote = FirewallService.mergeParseResults([fromFile, fromLive]);
+    if (remote.isEmpty) {
+      log('[NET] 路由器现网/配置中未解析到可同步的 IP/域名');
+      return (addedIps: 0, addedDomains: 0);
+    }
+
+    var addedIps = 0;
+    var addedDomains = 0;
+    final byIp = {for (final t in targets) t.ip: t};
+    for (final t in remote.targets) {
+      final local = byIp[t.ip];
+      if (local == null) {
+        targets.add(t);
+        byIp[t.ip] = t;
+        addedIps++;
+      } else {
+        if (local.note.isEmpty && t.note.isNotEmpty) local.note = t.note;
+        if (local.mac.isEmpty && t.mac.isNotEmpty) local.mac = t.mac;
+        if (t.blockInput) local.blockInput = true;
+      }
+    }
+
+    final byDomain = {
+      for (final d in domains) DomainStringRules.normalize(d.domain): d,
+    };
+    for (final d in remote.domains) {
+      final key = DomainStringRules.normalize(d.domain);
+      final local = byDomain[key];
+      if (local == null) {
+        domains.add(d);
+        byDomain[key] = d;
+        addedDomains++;
+      } else {
+        if (local.note.isEmpty && d.note.isNotEmpty) local.note = d.note;
+        if (d.blockDns) local.blockDns = true;
+        if (d.blockHttp) local.blockHttp = true;
+        if (d.blockHttps) local.blockHttps = true;
+      }
+    }
+
+    if (addedIps > 0 || addedDomains > 0) {
+      await persist();
+      _emitTargets();
+      log(
+        '[OK] 已从路由器同步封禁列表：'
+        '+IP $addedIps、+域名 $addedDomains'
+        '（现网合计 IP ${remote.targets.length}、域名 ${remote.domains.length}）',
+      );
+    } else {
+      log(
+        '[NET] 本机列表已覆盖路由器现网目标'
+        '（IP ${remote.targets.length}、域名 ${remote.domains.length}）',
+      );
+    }
+    return (addedIps: addedIps, addedDomains: addedDomains);
+  }
+
+  /// 手动：刷新快照后从路由器现网/配置合并补齐本机列表。
+  Future<void> syncListFromRouter() async {
+    if (!await ensureConnected()) return;
+    setBusy(true, '正在从路由器同步封禁列表…');
+    try {
+      for (var i = 0; i < 50 && _refreshInFlight; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      await refreshSnapshot(silent: true, force: true);
+      final snap = snapshot;
+      if (snap == null) {
+        log('[ERR] 无法读取路由器快照');
+        return;
+      }
+      final result = await _mergeListFromRouter(snap);
+      statusMessage =
+          '已同步：+IP ${result.addedIps}、+域名 ${result.addedDomains}';
+      _emitSession();
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] 从路由器同步失败：$e');
+    } finally {
+      setBusy(false);
+    }
   }
 
   // ------------------------------------------------------------------ 自动刷新 / 健康
@@ -1008,9 +1080,77 @@ class AppController extends ChangeNotifier {
       final r = await _fw!.syncPersistence(targets, domains: domains);
       lastReport = r;
       log(r.toPlainText());
+      await refreshSnapshot(silent: true, force: true);
     } catch (e) {
       lastError = '$e';
       log('[ERR] $e');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /// 统计生效/持久化缺口（启用中的目标）。
+  ({int liveGaps, int persistGaps}) countHealGaps(Snapshot snap) {
+    final enabledIps = targets.where((t) => t.enabled);
+    final enabledDomains = domains.where((t) => t.enabled);
+    final liveGaps = enabledIps.where((t) => !snap.forwardBlocked(t.ip)).length +
+        enabledDomains.where((t) => !DomainStringRules.fullyLive(snap, t)).length;
+    final persistGaps = enabledIps.where((t) => !snap.persisted(t.ip)).length +
+        enabledDomains.where((t) => !DomainStringRules.fullyPersisted(snap, t)).length;
+    return (liveGaps: liveGaps, persistGaps: persistGaps);
+  }
+
+  /// 一键愈合：补齐现网 DROP 与 `/etc/firewall.user` 持久化。
+  ///
+  /// - 仅持久化缺失 → 只写 firewall.user（避免重复插入现网规则）
+  /// - 存在生效缺失 → `applyAll` 同时下发现网并写持久化
+  Future<void> healAll() async {
+    if (!await ensureConnected()) return;
+    setBusy(true, '正在一键愈合…');
+    try {
+      for (var i = 0; i < 50 && _refreshInFlight; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 40));
+      }
+      await refreshSnapshot(silent: true, force: true);
+      final snap = snapshot;
+      if (snap == null) {
+        log('[ERR] 无法读取路由器快照，愈合中止');
+        return;
+      }
+
+      final gaps = countHealGaps(snap);
+      if (gaps.liveGaps == 0 && gaps.persistGaps == 0) {
+        statusMessage = '无需愈合：生效与持久化均已完整';
+        log('[OK] ${statusMessage!}');
+        _emitSession();
+        return;
+      }
+
+      late final OperationReport report;
+      if (gaps.liveGaps > 0) {
+        report = await _fw!.applyAll(targets, domains: domains);
+      } else {
+        report = await _fw!.syncPersistence(targets, domains: domains);
+      }
+      lastReport = report;
+      log(
+        '[HEAL] 生效缺失 ${gaps.liveGaps}、持久化缺失 ${gaps.persistGaps}\n'
+        '${report.toPlainText()}',
+      );
+
+      await refreshSnapshot(silent: true, force: true);
+      final after = snapshot == null ? gaps : countHealGaps(snapshot!);
+      statusMessage =
+          '愈合完成：仍缺生效 ${after.liveGaps}、持久化 ${after.persistGaps}';
+      if (after.liveGaps == 0 && after.persistGaps == 0) {
+        statusMessage = '愈合完成：生效与持久化已对齐';
+      }
+      log('[HEAL] ${statusMessage!}');
+      _emitSession();
+      _emitSnapshot();
+    } catch (e) {
+      lastError = '$e';
+      log('[ERR] 一键愈合失败：$e');
     } finally {
       setBusy(false);
     }

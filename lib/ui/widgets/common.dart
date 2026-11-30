@@ -218,11 +218,14 @@ class SectionCard extends StatelessWidget {
                   ),
                   if (actions.isNotEmpty) ...[
                     const SizedBox(width: 8),
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: actions,
+                    Flexible(
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        alignment: WrapAlignment.end,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: actions,
+                      ),
                     ),
                   ],
                 ],

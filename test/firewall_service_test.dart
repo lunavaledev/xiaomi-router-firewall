@@ -392,5 +392,101 @@ iptables -I INPUT 1 -s 8.8.8.8 -j DROP
       expect(parsed.targets.single.blockInput, isTrue);
       expect(parsed.domains, isEmpty);
     });
+
+    test('空受管块仍回填块外历史 IP（mergeWithDedup 场景）', () {
+      final svc = FirewallService(_FakeSession({}));
+      final merged = svc.mergeWithDedup(realFirewallUser, [
+        BlockTarget(ip: '165.154.6.81'),
+        BlockTarget(ip: '192.168.31.165'),
+        BlockTarget(ip: '192.168.1.165'),
+      ]);
+      expect(merged.contains('# >>> xrf managed block'), isTrue);
+      final block = merged.split('# >>> xrf managed block').last;
+      expect(block.contains('165.154.6.81'), isFalse);
+
+      final parsed = FirewallService.parsePersistenceConfig(merged);
+      expect(
+        parsed.targets.map((t) => t.ip).toSet(),
+        {'165.154.6.81', '192.168.31.165', '192.168.1.165'},
+      );
+      expect(
+        parsed.targets.firstWhere((t) => t.ip == '165.154.6.81').blockInput,
+        isTrue,
+      );
+      expect(
+        parsed.targets.firstWhere((t) => t.ip == '192.168.31.165').blockInput,
+        isTrue,
+      );
+    });
+
+    test('受管块内新 IP 与块外历史 IP 一并回填', () {
+      final withManaged = '''
+$realFirewallUser
+
+# >>> xrf managed block
+# --- 10.0.0.5 # 新目标
+iptables -I FORWARD 1 -s 10.0.0.5 -j DROP
+iptables -I FORWARD 1 -d 10.0.0.5 -j DROP
+# <<< xrf managed block end <<<
+''';
+      final parsed = FirewallService.parsePersistenceConfig(withManaged);
+      expect(
+        parsed.targets.map((t) => t.ip).toSet(),
+        {'165.154.6.81', '192.168.31.165', '192.168.1.165', '10.0.0.5'},
+      );
+      expect(
+        parsed.targets.firstWhere((t) => t.ip == '10.0.0.5').note,
+        '新目标',
+      );
+    });
+
+    test('parseLiveRules 从现网 DROP 提取 IP 与域名', () {
+      const text = '''
+Chain FORWARD (policy DROP 0 packets, 0 bytes)
+num   pkts bytes target     prot opt in     out     source               destination
+1        0     0 DROP       all  --  *      *       0.0.0.0/0            0.0.0.0/0
+2        0     0 DROP       all  --  *      *       0.0.0.0/0            165.154.6.81
+3        0     0 DROP       all  --  *      *       165.154.6.81         0.0.0.0/0
+4        0     0 DROP       all  --  *      *       0.0.0.0/0            202.79.172.38
+5        0     0 DROP       all  --  *      *       202.79.172.38        0.0.0.0/0
+6        0     0 DROP       tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:443 STRING match  "testin.cn" ALGO name bm TO 512
+7        0     0 DROP       udp  --  *      *       0.0.0.0/0            0.0.0.0/0            udp dpt:53 STRING match  "|09616d617a6f6e61777303636f6d|" ALGO name bm TO 65535 ICASE
+8        0     0 DROP       tcp  --  *      *       0.0.0.0/0            0.0.0.0/0            tcp dpt:80 STRING match  "Host: amazonaws.com" ALGO name bm TO 65535 ICASE
+9        0     0 forwarding_rule all  --  *      *       0.0.0.0/0            0.0.0.0/0
+''';
+      final rules = FirewallService.parseRules(text);
+      final parsed = FirewallService.parseLiveRules(rules);
+      expect(parsed.targets.map((t) => t.ip).toSet(), {'165.154.6.81', '202.79.172.38'});
+      expect(parsed.domains.map((d) => d.domain).toSet(), {'testin.cn', 'amazonaws.com'});
+      final testin = parsed.domains.firstWhere((d) => d.domain == 'testin.cn');
+      expect(testin.blockHttps, isTrue);
+      final aws = parsed.domains.firstWhere((d) => d.domain == 'amazonaws.com');
+      expect(aws.blockDns, isTrue);
+      expect(aws.blockHttp, isTrue);
+    });
+
+    test('mergeParseResults 合并配置与现网', () {
+      final file = FirewallService.parsePersistenceConfig('''
+# >>> xrf managed block
+# --- 165.154.6.81 # 外网
+iptables -I FORWARD 1 -s 165.154.6.81 -j DROP
+# <<< xrf managed block end <<<
+''');
+      final live = FirewallService.parseLiveRules([
+        LiveRule(
+          chain: 'FORWARD',
+          lineNumber: 1,
+          target: 'DROP',
+          source: '202.79.172.38',
+          destination: '0.0.0.0/0',
+          packets: 0,
+          bytes: 0,
+          raw: 'all -- in=* out=* 202.79.172.38 -> 0.0.0.0/0',
+        ),
+      ]);
+      final merged = FirewallService.mergeParseResults([file, live]);
+      expect(merged.targets.map((t) => t.ip).toSet(), {'165.154.6.81', '202.79.172.38'});
+      expect(merged.targets.firstWhere((t) => t.ip == '165.154.6.81').note, '外网');
+    });
   });
 }
