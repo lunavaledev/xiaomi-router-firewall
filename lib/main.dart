@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 
 import 'package:material_ui/material_ui.dart';
 
@@ -31,6 +33,7 @@ class RouterFirewallApp extends StatefulWidget {
 
 class _RouterFirewallAppState extends State<RouterFirewallApp> {
   ThemeMode _mode = ThemeMode.light;
+  AppLifecycleListener? _lifecycle;
 
   @override
   void initState() {
@@ -43,6 +46,24 @@ class _RouterFirewallAppState extends State<RouterFirewallApp> {
             _ => ThemeMode.system,
           });
     });
+    _lifecycle = AppLifecycleListener(
+      onResume: () => widget.controller.setUiAttentive(true),
+      onShow: () => widget.controller.setUiAttentive(true),
+      onInactive: () => widget.controller.setUiAttentive(false),
+      onHide: () => widget.controller.setUiAttentive(false),
+      onPause: () => widget.controller.setUiAttentive(false),
+      onExitRequested: () async {
+        await widget.controller.persistForShutdown();
+        return AppExitResponse.exit;
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _lifecycle?.dispose();
+    unawaited(widget.controller.persistForShutdown());
+    super.dispose();
   }
 
   @override

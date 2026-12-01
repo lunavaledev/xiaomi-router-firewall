@@ -8,28 +8,49 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/wan_uptime_chart.dart';
 
-class WanHealthPage extends StatelessWidget {
-  const WanHealthPage({super.key, required this.controller});
+/// IndexedStack 保活时，非当前页不订阅高频 tick，避免后台重绘 WebView。
+final ChangeNotifier _wanHealthIdle = ChangeNotifier();
+
+class WanHealthPage extends StatefulWidget {
+  const WanHealthPage({
+    super.key,
+    required this.controller,
+    this.active = false,
+  });
 
   final AppController controller;
+  final bool active;
+
+  @override
+  State<WanHealthPage> createState() => _WanHealthPageState();
+}
+
+class _WanHealthPageState extends State<WanHealthPage> {
+  @override
+  void didUpdateWidget(covariant WanHealthPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.active != oldWidget.active) {
+      setState(() {});
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
+    final c = widget.controller;
     return ListenableBuilder(
-      listenable: Listenable.merge([
-        controller.sessionTick,
-        controller.wanTick,
-        controller.wanUptimeTick,
-      ]),
+      listenable: widget.active
+          ? Listenable.merge([c.sessionTick, c.wanTick, c.wanUptimeTick])
+          : _wanHealthIdle,
       builder: (context, _) => _buildBody(context),
     );
   }
 
   Widget _buildBody(BuildContext context) {
-    final c = controller;
+    final c = widget.controller;
     final muted = SemanticColors.muted(context);
     final summary = c.wanUptime.summary();
     final series = c.wanUptime.series();
+    final times = c.wanUptime.seriesTimes();
     final onlineNow = c.lastPublicOnline;
 
     return SingleChildScrollView(
@@ -57,7 +78,7 @@ class WanHealthPage extends StatelessWidget {
                       const SizedBox(height: 10),
                       Divider(color: SemanticColors.border(context)),
                       const SizedBox(height: 10),
-                      InfoRow(
+                      const InfoRow(
                         label: '探测频率',
                         value: '约 5 秒',
                       ),
@@ -80,10 +101,15 @@ class WanHealthPage extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                WanUptimeChart(series: series, height: 96),
+                WanUptimeChart(
+                  series: series,
+                  times: times,
+                  active: widget.active,
+                  height: 96,
+                ),
                 const SizedBox(height: 8),
                 Text(
-                  '绿=有网 · 灰=无网 · 浅色=未采样',
+                  '绿=有网 · 灰=无网（每次探测各记一条）',
                   style: TextStyle(fontSize: 12, height: 1.45, color: muted),
                 ),
               ],
@@ -96,15 +122,21 @@ class WanHealthPage extends StatelessWidget {
 
   String _uptimeSubtitle(
     AppController c,
-    ({int onlineMinutes, int sampledMinutes, double ratio}) s,
+    ({
+      int onlineMinutes,
+      int sampledMinutes,
+      int onlineSamples,
+      int sampledCount,
+      double ratio,
+    }) s,
   ) {
-    if (s.sampledMinutes <= 0) {
+    if (s.sampledCount <= 0) {
       return c.connected ? '采样中…' : '未连接';
     }
     final onlineH = s.onlineMinutes ~/ 60;
     final onlineM = s.onlineMinutes % 60;
     final pct = (s.ratio * 100).toStringAsFixed(0);
-    return '采样 ${s.sampledMinutes} 分 · 在线 $onlineH小时$onlineM分（$pct%）';
+    return '采样 ${s.sampledCount} 次 · 在线约 $onlineH小时$onlineM分（$pct%）';
   }
 
   String _wanIpLine(AppController c) {

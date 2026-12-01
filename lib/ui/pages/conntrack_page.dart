@@ -145,7 +145,7 @@ class _ConntrackPageState extends State<ConntrackPage> {
     _pollTimer = null;
     if (!widget.active) return;
     _pollTimer = Timer.periodic(const Duration(seconds: 8), (_) {
-      if (!mounted || !widget.active || !c.connected) return;
+      if (!mounted || !widget.active || !c.connected || !c.uiAttentive) return;
       unawaited(c.refreshConntrack(silent: true));
     });
   }

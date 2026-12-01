@@ -116,6 +116,9 @@ class AppController extends ChangeNotifier {
   /// 运行日志页「动态查看」开启时：静默轮询也输出远程命令与结果。
   bool logRemoteCommands = false;
 
+  /// 仅在注视 UI 且开启动态日志时回显远程命令。
+  bool get echoRemoteCommands => logRemoteCommands && uiAttentive;
+
   Timer? _autoRefreshTimer;
   Timer? _logNotifyTimer;
   bool _refreshInFlight = false;
@@ -149,6 +152,10 @@ class AppController extends ChangeNotifier {
   Timer? _wanProbeTimer;
   bool _wanProbeInFlight = false;
   bool? lastPublicOnline;
+
+  /// 公网历史图 UI 节流（探测与落库仍按 5s；图表不必每次重绘）。
+  static const _wanUptimeUiEvery = Duration(seconds: 15);
+  DateTime? _lastWanUptimeUiAt;
 
   /// busy 期间积压的自动下发请求（合并为一次）。
   bool _pendingSync = false;
@@ -199,12 +206,53 @@ class AppController extends ChangeNotifier {
     _emitTargets();
   }
 
-  void _emitSession() => sessionTick.bump();
-  void _emitSnapshot() => snapshotTick.bump();
-  void _emitTargets() => targetsTick.bump();
-  void _emitLogs() => logTick.bump();
-  void _emitWan() => wanTick.bump();
-  void _emitConntrack() => conntrackTick.bump();
+  /// 是否正在注视 UI。为 false 时跳过界面 tick，后台仍轮询/筛命中/系统通知。
+  bool uiAttentive = true;
+
+  void setUiAttentive(bool value) {
+    if (uiAttentive == value) return;
+    uiAttentive = value;
+    if (!value) return;
+    // 回到前台：一次性把后台期间累积状态刷到界面。
+    sessionTick.bump();
+    snapshotTick.bump();
+    targetsTick.bump();
+    logTick.bump();
+    wanTick.bump();
+    wanUptimeTick.bump();
+    conntrackTick.bump();
+    updateTick.bump();
+  }
+
+  void _emitSession() {
+    if (!uiAttentive) return;
+    sessionTick.bump();
+  }
+
+  void _emitSnapshot() {
+    if (!uiAttentive) return;
+    snapshotTick.bump();
+  }
+
+  void _emitTargets() {
+    if (!uiAttentive) return;
+    targetsTick.bump();
+  }
+
+  void _emitLogs() {
+    if (!uiAttentive) return;
+    logTick.bump();
+  }
+
+  void _emitWan() {
+    if (!uiAttentive) return;
+    wanTick.bump();
+  }
+
+  void _emitConntrack() {
+    if (!uiAttentive) return;
+    conntrackTick.bump();
+  }
 
   void _clearConntrack() {
     conntrack = null;
@@ -306,6 +354,17 @@ class AppController extends ChangeNotifier {
   }
 
   /// 用相邻两次 WAN 字节计数换算实时上下行速率。
+  /// 与底栏/侧栏展示粒度对齐，文案不变就不打 wanTick。
+  static String _wanRateBucket(double bps) {
+    final v = bps.isFinite && bps > 0 ? bps : 0.0;
+    if (v < 1000) return '${v.round()}B';
+    if (v < 1000 * 1000) return '${(v / 1000).toStringAsFixed(1)}K';
+    if (v < 1000 * 1000 * 1000) {
+      return '${(v / (1000 * 1000)).toStringAsFixed(2)}M';
+    }
+    return '${(v / (1000 * 1000 * 1000)).toStringAsFixed(2)}G';
+  }
+
   void _updateWanSpeed(Snapshot s) {
     final iface = s.wanIface.trim();
     if (iface.isEmpty) return;
@@ -314,9 +373,13 @@ class AppController extends ChangeNotifier {
     final tx = s.wanTxBytes;
     final at = s.takenAt;
     final prevIface = wanIface;
+    final prevIp = wanIp;
     final prevRx = _prevWanRx;
     final prevTx = _prevWanTx;
     final prevAt = _prevWanAt;
+    final prevReady = wanSpeedReady;
+    final prevRxBps = wanRxBps;
+    final prevTxBps = wanTxBps;
 
     wanIface = iface;
     if (s.wanIp.trim().isNotEmpty) wanIp = s.wanIp.trim();
@@ -328,7 +391,7 @@ class AppController extends ChangeNotifier {
       wanSpeedReady = false;
       wanRxBps = 0;
       wanTxBps = 0;
-      _emitWan();
+      if (prevReady || prevIface != iface || prevIp != wanIp) _emitWan();
       return;
     }
 
@@ -342,14 +405,17 @@ class AppController extends ChangeNotifier {
       wanSpeedReady = false;
       wanRxBps = 0;
       wanTxBps = 0;
-      _emitWan();
+      if (prevReady) _emitWan();
       return;
     }
 
     wanRxBps = drx / dt;
     wanTxBps = dtx / dt;
     wanSpeedReady = true;
-    _emitWan();
+    final metaChanged = prevIface != iface || prevIp != wanIp || !prevReady;
+    final rateChanged = _wanRateBucket(prevRxBps) != _wanRateBucket(wanRxBps) ||
+        _wanRateBucket(prevTxBps) != _wanRateBucket(wanTxBps);
+    if (metaChanged || rateChanged) _emitWan();
   }
 
   /// 健康详情优先展示开机时长；不可用时回退为 [fallback]。
@@ -434,8 +500,14 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  /// 退出前落盘（公网采样等）。可重复调用。
+  Future<void> persistForShutdown() async {
+    await wanUptime.flush();
+  }
+
   Future<void> disconnect() async {
     _stopMonitors();
+    await persistForShutdown();
     await _session?.close();
     _session = null;
     _fw = null;
@@ -754,25 +826,34 @@ class AppController extends ChangeNotifier {
     try {
       final r = await _session!.run(
         r'ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1; echo $?',
-        silent: !logRemoteCommands,
+        silent: !echoRemoteCommands,
         timeout: const Duration(seconds: 6),
       );
       final code = r.combined.trim().split(RegExp(r'\s+')).last;
-      final online = code == '0';
-      lastPublicOnline = online;
-      wanUptime.record(DateTime.now(), online: online);
-      unawaited(wanUptime.save());
-      wanUptimeTick.bump();
-      _emitWan();
+      _onPublicProbeResult(code == '0');
     } catch (_) {
-      lastPublicOnline = false;
-      wanUptime.record(DateTime.now(), online: false);
-      unawaited(wanUptime.save());
-      wanUptimeTick.bump();
-      _emitWan();
+      _onPublicProbeResult(false);
     } finally {
       _wanProbeInFlight = false;
     }
+  }
+
+  void _onPublicProbeResult(bool online) {
+    final changed = lastPublicOnline != online;
+    lastPublicOnline = online;
+    wanUptime.record(DateTime.now(), online: online);
+    // 平时节流落盘；关闭/退出走 flush。
+    unawaited(wanUptime.save());
+
+    if (!uiAttentive) return;
+    final now = DateTime.now();
+    final dueUi = _lastWanUptimeUiAt == null ||
+        now.difference(_lastWanUptimeUiAt!) >= _wanUptimeUiEvery;
+    if (changed || dueUi) {
+      _lastWanUptimeUiAt = now;
+      wanUptimeTick.bump();
+    }
+    if (changed) _emitWan();
   }
 
   /// 规则内容指纹（忽略 takenAt）：未变则跳过整树 rebuild。
@@ -844,7 +925,7 @@ class AppController extends ChangeNotifier {
     lastConntrackError = null;
     _emitConntrack();
     try {
-      final snap = await _ct!.fetch(silent: silent && !logRemoteCommands);
+      final snap = await _ct!.fetch(silent: silent && !echoRemoteCommands);
       conntrack = snap;
       conntrackStats = ConntrackService.summarize(
         snap.entries,
@@ -900,7 +981,7 @@ class AppController extends ChangeNotifier {
       // UI 仍 silent（不 busy / 不写 [OK]），但动态日志页要求输出命令与结果。
       final s = await _fw!.snapshot(
         light: useLight,
-        silent: silent && !logRemoteCommands,
+        silent: silent && !echoRemoteCommands,
       );
       if (useLight) {
         _lightRefreshStreak += 1;
@@ -1475,6 +1556,7 @@ class AppController extends ChangeNotifier {
   @override
   void dispose() {
     _stopMonitors();
+    unawaited(persistForShutdown());
     _logNotifyTimer?.cancel();
     _logNotifyTimer = null;
     sessionTick.dispose();

@@ -56,7 +56,7 @@ class _HomeShellState extends State<HomeShell> {
                       ArpPage(controller: c),
                       ConntrackPage(controller: c, active: _index == 3),
                       LogsPage(controller: c, active: _index == 4),
-                      WanHealthPage(controller: c),
+                      WanHealthPage(controller: c, active: _index == 5),
                       BasicInfoPage(controller: c),
                       SnPasswordPage(controller: c),
                     ],

@@ -27,10 +27,17 @@ class WanUptimeChart extends StatefulWidget {
   const WanUptimeChart({
     super.key,
     required this.series,
+    this.times = const [],
+    this.active = true,
     this.height = 72,
   });
 
+  /// 每次探测结果；与 [times] 等长时按真实时间打标签。
   final List<bool?> series;
+  final List<DateTime> times;
+
+  /// 页面不可见时跳过 WebView setOption，降低后台开销。
+  final bool active;
   final double height;
 
   @override
@@ -205,7 +212,10 @@ class _WanUptimeChartState extends State<WanUptimeChart> {
   @override
   void didUpdateWidget(covariant WanUptimeChart oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!_listEquals(oldWidget.series, widget.series)) {
+    if (widget.active &&
+        (oldWidget.active != widget.active ||
+            !_listEquals(oldWidget.series, widget.series) ||
+            !_timesEquals(oldWidget.times, widget.times))) {
       _log('series updated len=${widget.series.length}');
       // ignore: discarded_futures
       _applyOption();
@@ -221,13 +231,23 @@ class _WanUptimeChartState extends State<WanUptimeChart> {
     return true;
   }
 
+  bool _timesEquals(List<DateTime> a, List<DateTime> b) {
+    if (identical(a, b)) return true;
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+
   Future<void> _applyOption({bool force = false}) async {
-    if (!_pageReady || !mounted) {
-      _log('apply skip pageReady=$_pageReady');
+    if (!widget.active || !_pageReady || !mounted) {
+      _log('apply skip active=${widget.active} pageReady=$_pageReady');
       return;
     }
     final option = _buildOption(
       series: widget.series,
+      times: widget.times,
       online: SemanticColors.ok(context),
       offline: SemanticColors.muted(context).withValues(alpha: 0.45),
       unknown: SemanticColors.surfaceMuted(context),
@@ -346,8 +366,17 @@ class _WanUptimeChartState extends State<WanUptimeChart> {
     return 'rgba($r,$g,$b,${(a / 255).toStringAsFixed(2)})';
   }
 
+  static String _formatLabel(DateTime t) {
+    return '${t.month.toString().padLeft(2, '0')}-'
+        '${t.day.toString().padLeft(2, '0')} '
+        '${t.hour.toString().padLeft(2, '0')}:'
+        '${t.minute.toString().padLeft(2, '0')}:'
+        '${t.second.toString().padLeft(2, '0')}';
+  }
+
   static String _buildOption({
     required List<bool?> series,
+    required List<DateTime> times,
     required Color online,
     required Color offline,
     required Color unknown,
@@ -356,13 +385,10 @@ class _WanUptimeChartState extends State<WanUptimeChart> {
     final labels = <String>[];
     final data = <List<int>>[];
     for (var i = 0; i < series.length; i++) {
-      final t = now.subtract(Duration(minutes: series.length - 1 - i));
-      labels.add(
-        '${t.month.toString().padLeft(2, '0')}-'
-        '${t.day.toString().padLeft(2, '0')} '
-        '${t.hour.toString().padLeft(2, '0')}:'
-        '${t.minute.toString().padLeft(2, '0')}',
-      );
+      final t = i < times.length
+          ? times[i]
+          : now.subtract(Duration(seconds: 5 * (series.length - 1 - i)));
+      labels.add(_formatLabel(t));
       final v = series[i];
       final code = v == null ? 0 : (v ? 2 : 1);
       data.add([i, 0, code]);
