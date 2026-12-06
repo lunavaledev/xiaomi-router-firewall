@@ -45,5 +45,20 @@ void main() {
       h.record(DateTime(2026, 12, 1, 12, 0, 0), online: true);
       expect(h.isDirty, isTrue);
     });
+
+    test('outages 合并连续无网采样', () {
+      final h = WanUptimeHistory();
+      final at = DateTime(2026, 12, 1, 12, 0, 0);
+      h.record(at, online: true);
+      h.record(at.add(const Duration(seconds: 5)), online: false);
+      h.record(at.add(const Duration(seconds: 10)), online: false);
+      h.record(at.add(const Duration(seconds: 15)), online: true);
+      h.record(at.add(const Duration(seconds: 20)), online: false);
+
+      final o = h.outages(now: at.add(const Duration(seconds: 25)));
+      expect(o, hasLength(2));
+      expect(o[0].samples, 2);
+      expect(o[1].samples, 1);
+    });
   });
 }

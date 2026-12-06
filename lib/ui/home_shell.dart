@@ -133,7 +133,7 @@ class _SideNav extends StatelessWidget {
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
-                          'Xiaomi Firewall Manager',
+                          '小米封禁管理',
                           style: TextStyle(
                             fontSize: 14,
                             fontWeight: FontWeight.w700,

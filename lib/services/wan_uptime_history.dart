@@ -126,6 +126,35 @@ class WanUptimeHistory {
     return [for (final s in _samples) s.at];
   }
 
+  /// 近 24h 掉线段（连续无网采样合并；忽略单点毛刺可在 UI 侧再滤）。
+  List<({DateTime start, DateTime end, int samples})> outages({DateTime? now}) {
+    _prune(now: now);
+    if (_samples.isEmpty) return const [];
+    final out = <({DateTime start, DateTime end, int samples})>[];
+    DateTime? start;
+    DateTime? end;
+    var count = 0;
+    void flush() {
+      if (start == null || end == null || count <= 0) return;
+      out.add((start: start!, end: end!, samples: count));
+      start = null;
+      end = null;
+      count = 0;
+    }
+
+    for (final s in _samples) {
+      if (!s.online) {
+        start ??= s.at;
+        end = s.at;
+        count++;
+      } else {
+        flush();
+      }
+    }
+    flush();
+    return out;
+  }
+
   /// 按相邻采样间距估算在线时长与占比。
   ({
     int onlineMinutes,
