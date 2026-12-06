@@ -59,9 +59,11 @@ class _WanUptimeChartState extends State<WanUptimeChart> {
           builder: (context, constraints) {
             final width = constraints.maxWidth;
             // 约 15 分钟一格；宽度不够时自动减少格数。
-            final count = width.isFinite && width > 1
-                ? math.min(96, math.max(48, (width / 8).floor()))
+            // 对宽度取整再算格数，并做滞回，避免滚动条/布局微抖导致整图重映射。
+            final rawCount = width.isFinite && width > 1
+                ? math.min(96, math.max(48, (width.floor() / 8).floor()))
                 : 96;
+            final count = _stableSlotCount(rawCount);
             _ensureSlots(count);
 
             final hover = (_hoverIndex != null &&
@@ -73,10 +75,14 @@ class _WanUptimeChartState extends State<WanUptimeChart> {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                if (hover != null) ...[
-                  _HoverBanner(slot: hover),
-                  const SizedBox(height: 8),
-                ],
+                // 固定占位，悬停信息不插入文档流，避免整块图上下跳。
+                SizedBox(
+                  height: 40,
+                  child: hover == null
+                      ? const SizedBox.expand()
+                      : _HoverBanner(slot: hover),
+                ),
+                const SizedBox(height: 8),
                 Container(
                   height: widget.height,
                   decoration: BoxDecoration(
@@ -95,7 +101,8 @@ class _WanUptimeChartState extends State<WanUptimeChart> {
                       final w = e.localPosition.dx;
                       final total = math.max(1.0, width - 12);
                       if (_slots.isEmpty) return;
-                      final idx = (w / total * count).floor().clamp(0, count - 1);
+                      final idx =
+                          (w / total * count).floor().clamp(0, count - 1);
                       if (idx != _hoverIndex) {
                         setState(() => _hoverIndex = idx);
                       }
@@ -142,22 +149,31 @@ class _WanUptimeChartState extends State<WanUptimeChart> {
     );
   }
 
+  /// 格数滞回：宽度抖动一两格时保持旧值，避免整图跳格。
+  int _stableSlotCount(int rawCount) {
+    if (_slotCount <= 0) return rawCount;
+    if ((rawCount - _slotCount).abs() <= 1) return _slotCount;
+    return rawCount;
+  }
+
   void _ensureSlots(int count) {
     final last = widget.series.isEmpty ? null : widget.series.last;
     final lastTime = widget.times.isEmpty ? null : widget.times.last;
-    final now = DateTime.now();
-    final changed = count != _slotCount ||
+    // 窗口右端对齐到「一格」边界，采样刷新时不再整体平移重映射。
+    final alignedEnd = _alignedWindowEnd(DateTime.now(), count);
+    final dataChanged = count != _slotCount ||
         widget.series.length != _sourceLen ||
         last != _sourceLast ||
         lastTime != _sourceLastTime;
-    if (!changed && _slots.length == count) return;
+    final windowMoved = alignedEnd != _windowEnd;
+    if (!dataChanged && !windowMoved && _slots.length == count) return;
 
     _slotCount = count;
     _sourceLen = widget.series.length;
     _sourceLast = last;
     _sourceLastTime = lastTime;
-    _windowEnd = now;
-    _windowStart = now.subtract(const Duration(hours: 24));
+    _windowEnd = alignedEnd;
+    _windowStart = alignedEnd.subtract(const Duration(hours: 24));
     _slots = _buildSlots(
       series: widget.series,
       times: widget.times,
@@ -165,6 +181,16 @@ class _WanUptimeChartState extends State<WanUptimeChart> {
       start: _windowStart,
       end: _windowEnd,
     );
+  }
+
+  /// 把「现在」对齐到 24h/格数 的整数倍，使格边界在两次对齐之间保持不变。
+  static DateTime _alignedWindowEnd(DateTime now, int slotCount) {
+    final n = math.max(1, slotCount);
+    final slotMs =
+        const Duration(hours: 24).inMilliseconds ~/ n;
+    final ms = now.millisecondsSinceEpoch;
+    final aligned = (ms ~/ slotMs) * slotMs;
+    return DateTime.fromMillisecondsSinceEpoch(aligned);
   }
 
   static List<_Slot> _buildSlots({
