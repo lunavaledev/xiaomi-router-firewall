@@ -8,7 +8,7 @@ import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/wan_uptime_chart.dart';
 
-/// IndexedStack 保活时，非当前页不订阅高频 tick，避免后台重绘 WebView。
+/// IndexedStack 保活时，非当前页不订阅高频 tick，避免后台无意义重绘。
 final ChangeNotifier _wanHealthIdle = ChangeNotifier();
 
 class WanHealthPage extends StatefulWidget {

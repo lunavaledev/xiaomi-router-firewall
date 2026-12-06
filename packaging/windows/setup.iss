@@ -1,4 +1,4 @@
-; Inno Setup script for Xiaomi Router Firewall (Windows x64)
+﻿; Inno Setup script for Xiaomi Router Firewall (Windows x64)
 ; Built by CI after `flutter build windows --release`.
 ;
 ; Required defines (passed via /D):
@@ -20,8 +20,9 @@
   #define OutputBase "XiaomiRouterFirewall-Setup-x64"
 #endif
 
+; Keep ProductName / install dir ASCII-stable so shared_preferences path
+; (%APPDATA%\com.luna\<ProductName>) is not reset across upgrades.
 #define MyAppName "Xiaomi Firewall Manager"
-#define MyAppNameZh "小米封禁管理"
 #define MyAppPublisher "com.luna"
 #define MyAppExeName "xiaomi_router_firewall.exe"
 
@@ -62,7 +63,6 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{group}\{#MyAppNameZh}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]

@@ -54,7 +54,7 @@ cat > "$STAGE/usr/share/applications/$PKG_NAME.desktop" <<EOF
 Type=Application
 Version=1.0
 Name=Xiaomi Firewall Manager
-Name[zh_CN]=小米封禁管理
+Name[zh_CN]=Xiaomi Firewall Manager
 Comment=Manage Xiaomi/OpenWrt router firewall rules
 Comment[zh_CN]=管理小米/OpenWrt 路由器防火墙规则
 Exec=$PKG_NAME

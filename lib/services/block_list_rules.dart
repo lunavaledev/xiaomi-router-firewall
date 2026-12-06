@@ -29,7 +29,7 @@ class BlockListRules {
     Iterable<DomainBlock> domains = const [],
   }) {
     final buf = StringBuffer()
-      ..writeln('# 小米封禁管理 · 封禁规则')
+      ..writeln('# Xiaomi Firewall Manager · 封禁规则')
       ..writeln('# IP：一行一个 IPv4；可选「IP 备注」')
       ..writeln('# 域名：domain 名称 [dns] [http] [https] [备注]')
       ..writeln('#       也可直接写合法域名；未写通道时默认三通道全开')

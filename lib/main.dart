@@ -70,7 +70,7 @@ class _RouterFirewallAppState extends State<RouterFirewallApp> {
   Widget build(BuildContext context) {
     final isWindows = Platform.isWindows;
     return MaterialApp(
-      title: '小米封禁管理',
+      title: 'Xiaomi Firewall Manager',
       debugShowCheckedModeBanner: false,
       themeMode: _mode,
       theme: AppTheme.applyFallback(AppTheme.light(), isWindows),

@@ -89,6 +89,9 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
+            // ProductName must stay a stable ASCII id: path_provider / shared_preferences
+            // store data under %APPDATA%\<CompanyName>\<ProductName>\. Changing it
+            // resets local profiles (password, block list, etc.).
             VALUE "CompanyName", "com.luna" "\0"
             VALUE "FileDescription", "Xiaomi Firewall Manager" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"

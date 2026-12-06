@@ -11,7 +11,7 @@ if [[ -z "$VERSION" ]]; then
 fi
 
 RELEASE_DIR="$ROOT_DIR/build/macos/Build/Products/Release"
-APP_PATH="$RELEASE_DIR/小米封禁管理.app"
+APP_PATH="$RELEASE_DIR/Xiaomi Firewall Manager.app"
 if [[ ! -d "$APP_PATH" ]]; then
   APP_PATH="$(find "$RELEASE_DIR" -maxdepth 1 -name '*.app' | head -n 1 || true)"
 fi
