@@ -10,9 +10,11 @@ void main() {
       h.record(at.add(const Duration(seconds: 5)), online: false);
       h.record(at.add(const Duration(seconds: 10)), online: true);
 
+      final now = at.add(const Duration(seconds: 15));
       expect(h.samples, hasLength(3));
       expect(h.samples.map((s) => s.online).toList(), [true, false, true]);
-      expect(h.series(), [true, false, true]);
+      // series() 会按 now 做 24h 裁剪；固定日期样本必须传入接近采样的 now。
+      expect(h.series(now: now), [true, false, true]);
     });
 
     test('summary 按采样计数且 offline 计入占比', () {
