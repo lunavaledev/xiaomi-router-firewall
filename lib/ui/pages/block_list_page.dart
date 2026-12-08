@@ -213,11 +213,11 @@ class BlockListPage extends StatelessWidget {
     if (result == null || result.targets.isEmpty) return;
     final added = await c.addTargetsBatch(result.targets);
     if (!context.mounted) return;
-    final skipped = result.duplicateCount + result.existingCount;
     final parts = <String>[
       '已新增 $added 条',
       if (result.invalidCount > 0) '无效 ${result.invalidCount} 行',
-      if (skipped > 0) '跳过重复/已存在 $skipped 条',
+      if (result.existingCount > 0) '重复（已在列表）${result.existingCount} 条',
+      if (result.duplicateCount > 0) '粘贴重复 ${result.duplicateCount} 条',
     ];
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(parts.join(' · '))));
   }
@@ -234,11 +234,11 @@ class BlockListPage extends StatelessWidget {
     if (result == null || result.targets.isEmpty) return;
     final added = await c.addDomainsBatch(result.targets);
     if (!context.mounted) return;
-    final skipped = result.duplicateCount + result.existingCount;
     final parts = <String>[
       '已新增 $added 条',
       if (result.invalidCount > 0) '无效 ${result.invalidCount} 行',
-      if (skipped > 0) '跳过重复/已存在 $skipped 条',
+      if (result.existingCount > 0) '重复（已在列表）${result.existingCount} 条',
+      if (result.duplicateCount > 0) '粘贴重复 ${result.duplicateCount} 条',
     ];
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(parts.join(' · '))));
   }
@@ -809,6 +809,8 @@ class _AddTargetsDialogState extends State<_AddTargetsDialog> {
   late final TextEditingController _text;
   late final TextEditingController _note;
   String? _preview;
+  String? _hint;
+  bool _hintIsWarn = false;
 
   @override
   void initState() {
@@ -872,17 +874,54 @@ class _AddTargetsDialogState extends State<_AddTargetsDialog> {
     );
   }
 
+  String _statusText(_AddTargetsResult r) {
+    final parts = <String>['可新增 ${r.targets.length} 条'];
+    if (r.invalidCount > 0) parts.add('无效 ${r.invalidCount}');
+    if (r.duplicateCount > 0) parts.add('粘贴重复 ${r.duplicateCount}');
+    if (r.existingCount > 0) parts.add('列表重复 ${r.existingCount}');
+    return parts.join(' · ');
+  }
+
+  String _emptySubmitHint(_AddTargetsResult r) {
+    final skipped = r.duplicateCount + r.existingCount;
+    if (skipped > 0 && r.invalidCount == 0) {
+      if (r.existingCount == 1 && r.duplicateCount == 0) {
+        return '重复：该 IP 已存在，未新增';
+      }
+      if (r.existingCount > 0 && r.duplicateCount > 0) {
+        return '重复：列表已有 ${r.existingCount} 条，粘贴内重复 ${r.duplicateCount} 条';
+      }
+      if (r.existingCount > 0) {
+        return '重复：这 ${r.existingCount} 条 IP 已在列表中，未新增';
+      }
+      return '重复：粘贴内容内有 ${r.duplicateCount} 条重复，未新增';
+    }
+    if (r.invalidCount > 0) {
+      return skipped > 0
+          ? '没有可新增的有效 IP（无效 ${r.invalidCount}，重复 $skipped）'
+          : '没有可新增的有效 IP（无效 ${r.invalidCount} 行）';
+    }
+    return '请先输入至少一个 IP';
+  }
+
   void _refreshPreview() {
     final r = _parse();
+    final skipped = r.duplicateCount + r.existingCount;
     setState(() {
-      _preview =
-          '可新增 ${r.targets.length} 条 · 无效 ${r.invalidCount} · 重复 ${r.duplicateCount} · 已存在 ${r.existingCount}';
+      _hint = null;
+      _preview = _statusText(r);
+      _hintIsWarn = skipped > 0;
     });
   }
 
   @override
   Widget build(BuildContext context) {
     final muted = SemanticColors.muted(context);
+    final warn = SemanticColors.warn(context);
+    final tip = _hint ?? _preview;
+    final tipColor = _hint != null
+        ? SemanticColors.danger(context)
+        : (_hintIsWarn ? warn : muted);
     return AlertDialog(
       title: const Text('新增'),
       content: SizedBox(
@@ -902,10 +941,11 @@ class _AddTargetsDialogState extends State<_AddTargetsDialog> {
               autofocus: true,
               onChanged: (_) => _refreshPreview(),
               style: const TextStyle(fontFamily: 'Menlo', fontSize: 12.5, height: 1.45),
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: 'IP',
                 alignLabelWithHint: true,
                 hintText: '192.168.31.10\n192.168.31.20',
+                errorText: _hint,
               ),
             ),
             const SizedBox(height: 12),
@@ -916,9 +956,9 @@ class _AddTargetsDialogState extends State<_AddTargetsDialog> {
                 hintText: '单个或多个 IP 共用此备注',
               ),
             ),
-            if (_preview != null) ...[
+            if (tip != null && _hint == null) ...[
               const SizedBox(height: 10),
-              Text(_preview!, style: TextStyle(fontSize: 12, color: muted)),
+              Text(tip, style: TextStyle(fontSize: 12, color: tipColor)),
             ],
           ],
         ),
@@ -929,15 +969,11 @@ class _AddTargetsDialogState extends State<_AddTargetsDialog> {
           onPressed: () {
             final r = _parse();
             if (r.targets.isEmpty) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    r.invalidCount > 0 || r.duplicateCount > 0 || r.existingCount > 0
-                        ? '没有可新增的有效 IP'
-                        : '请先输入至少一个 IP',
-                  ),
-                ),
-              );
+              setState(() {
+                _hint = _emptySubmitHint(r);
+                _preview = _statusText(r);
+                _hintIsWarn = true;
+              });
               return;
             }
             Navigator.pop(context, r);
@@ -1213,6 +1249,8 @@ class _AddDomainsDialogState extends State<_AddDomainsDialog> {
   bool _http = true;
   bool _https = true;
   String? _preview;
+  String? _hint;
+  bool _hintIsWarn = false;
 
   @override
   void initState() {
@@ -1272,17 +1310,54 @@ class _AddDomainsDialogState extends State<_AddDomainsDialog> {
     );
   }
 
+  String _statusText(_AddDomainsResult r) {
+    final parts = <String>['可新增 ${r.targets.length} 条'];
+    if (r.invalidCount > 0) parts.add('无效 ${r.invalidCount}');
+    if (r.duplicateCount > 0) parts.add('粘贴重复 ${r.duplicateCount}');
+    if (r.existingCount > 0) parts.add('列表重复 ${r.existingCount}');
+    return parts.join(' · ');
+  }
+
+  String _emptySubmitHint(_AddDomainsResult r) {
+    final skipped = r.duplicateCount + r.existingCount;
+    if (skipped > 0 && r.invalidCount == 0) {
+      if (r.existingCount == 1 && r.duplicateCount == 0) {
+        return '重复：该域名已存在，未新增';
+      }
+      if (r.existingCount > 0 && r.duplicateCount > 0) {
+        return '重复：列表已有 ${r.existingCount} 条，粘贴内重复 ${r.duplicateCount} 条';
+      }
+      if (r.existingCount > 0) {
+        return '重复：这 ${r.existingCount} 条域名已在列表中，未新增';
+      }
+      return '重复：粘贴内容内有 ${r.duplicateCount} 条重复，未新增';
+    }
+    if (r.invalidCount > 0) {
+      return skipped > 0
+          ? '没有可新增的有效域名（无效 ${r.invalidCount}，重复 $skipped）'
+          : '没有可新增的有效域名（无效 ${r.invalidCount} 行）';
+    }
+    return '请先输入至少一个域名';
+  }
+
   void _refreshPreview() {
     final r = _parse();
+    final skipped = r.duplicateCount + r.existingCount;
     setState(() {
-      _preview =
-          '可新增 ${r.targets.length} 条 · 无效 ${r.invalidCount} · 重复 ${r.duplicateCount} · 已存在 ${r.existingCount}';
+      _hint = null;
+      _preview = _statusText(r);
+      _hintIsWarn = skipped > 0;
     });
   }
 
   @override
   Widget build(BuildContext context) {
     final muted = SemanticColors.muted(context);
+    final warn = SemanticColors.warn(context);
+    final tip = _hint ?? _preview;
+    final tipColor = _hint != null
+        ? SemanticColors.danger(context)
+        : (_hintIsWarn ? warn : muted);
     return AlertDialog(
       title: const Text('新增'),
       content: SizedBox(
@@ -1302,10 +1377,11 @@ class _AddDomainsDialogState extends State<_AddDomainsDialog> {
               autofocus: true,
               onChanged: (_) => _refreshPreview(),
               style: const TextStyle(fontFamily: 'Menlo', fontSize: 12.5, height: 1.45),
-              decoration: const InputDecoration(
+              decoration: InputDecoration(
                 labelText: '域名',
                 alignLabelWithHint: true,
                 hintText: 'example.com\ncdn.example.org',
+                errorText: _hint,
               ),
             ),
             const SizedBox(height: 12),
@@ -1342,9 +1418,9 @@ class _AddDomainsDialogState extends State<_AddDomainsDialog> {
                 padding: const EdgeInsets.only(top: 6),
                 child: Text('至少勾选一个通道', style: TextStyle(fontSize: 12, color: SemanticColors.danger(context))),
               ),
-            if (_preview != null) ...[
+            if (tip != null && _hint == null) ...[
               const SizedBox(height: 10),
-              Text(_preview!, style: TextStyle(fontSize: 12, color: muted)),
+              Text(tip, style: TextStyle(fontSize: 12, color: tipColor)),
             ],
           ],
         ),
@@ -1354,22 +1430,18 @@ class _AddDomainsDialogState extends State<_AddDomainsDialog> {
         FilledButton(
           onPressed: () {
             if (!_dns && !_http && !_https) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('请至少勾选 DNS / HTTP / HTTPS 之一')),
-              );
+              setState(() {
+                _hint = '请至少勾选 DNS / HTTP / HTTPS 之一';
+              });
               return;
             }
             final r = _parse();
             if (r.targets.isEmpty) {
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    r.invalidCount > 0 || r.duplicateCount > 0 || r.existingCount > 0
-                        ? '没有可新增的有效域名'
-                        : '请先输入至少一个域名',
-                  ),
-                ),
-              );
+              setState(() {
+                _hint = _emptySubmitHint(r);
+                _preview = _statusText(r);
+                _hintIsWarn = true;
+              });
               return;
             }
             Navigator.pop(context, r);
