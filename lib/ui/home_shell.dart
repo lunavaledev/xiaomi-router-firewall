@@ -15,6 +15,7 @@ import 'pages/conntrack_page.dart';
 import 'pages/logs_page.dart';
 import 'pages/rules_page.dart';
 import 'pages/sn_password_page.dart';
+import 'pages/terminal_page.dart';
 import 'pages/wan_health_page.dart';
 import 'theme.dart';
 import 'widgets/common.dart';
@@ -55,8 +56,9 @@ class _HomeShellState extends State<HomeShell> {
                       RulesPage(controller: c),
                       ArpPage(controller: c),
                       ConntrackPage(controller: c, active: _index == 3),
-                      LogsPage(controller: c, active: _index == 4),
-                      WanHealthPage(controller: c, active: _index == 5),
+                      TerminalPage(controller: c, active: _index == 4),
+                      LogsPage(controller: c, active: _index == 5),
+                      WanHealthPage(controller: c, active: _index == 6),
                       BasicInfoPage(controller: c),
                       SnPasswordPage(controller: c),
                     ],
@@ -109,7 +111,8 @@ class _SideNav extends StatelessWidget {
       (Icons.dns_outlined, '现网规则'),
       (Icons.lan_outlined, 'ARP / 接口'),
       (Icons.hub_outlined, '实时连接'),
-      (Icons.terminal, '运行日志'),
+      (Icons.terminal, '终端'),
+      (Icons.article_outlined, '运行日志'),
       (Icons.public_outlined, '公网健康'),
       (Icons.info_outline, '基本信息'),
       (Icons.lock_outline, '密码推算'),
@@ -181,7 +184,7 @@ class _SideNav extends StatelessWidget {
                         onTap: () => onSelect(i),
                         badge: i == 0
                             ? badge
-                            : i == 6 && controller.updateAvailable
+                            : i == 7 && controller.updateAvailable
                                 ? 1
                                 : null,
                       ),

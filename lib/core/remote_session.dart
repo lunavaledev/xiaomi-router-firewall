@@ -187,6 +187,24 @@ class SshRemoteSession extends RemoteSession {
     return r;
   }
 
+  /// 打开交互式 PTY shell（供终端页使用；与 [run] 分通道，互不阻塞）。
+  Future<SSHSession> openShell({
+    int cols = 80,
+    int rows = 24,
+  }) async {
+    final client = _client;
+    if (client == null || client.isClosed) {
+      throw Exception('SSH 会话未建立');
+    }
+    return client.shell(
+      pty: SSHPtyConfig(
+        type: 'xterm-256color',
+        width: cols,
+        height: rows,
+      ),
+    );
+  }
+
   @override
   Future<void> close() async {
     try {

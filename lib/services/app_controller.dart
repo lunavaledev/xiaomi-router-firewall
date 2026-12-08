@@ -4,6 +4,7 @@ library;
 import 'dart:async';
 import 'dart:io';
 
+import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/foundation.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
@@ -525,6 +526,23 @@ class AppController extends ChangeNotifier {
   }
 
   Future<bool> ensureConnected() async => connected || await connect();
+
+  /// 终端页：在当前 SSH 连接上打开交互式 shell。
+  ///
+  /// Telnet 暂不支持；调用方需处理异常。
+  Future<SSHSession> openTerminalShell({
+    int cols = 80,
+    int rows = 24,
+  }) async {
+    if (!await ensureConnected()) {
+      throw Exception('未连接到路由器');
+    }
+    final s = _session;
+    if (s is! SshRemoteSession) {
+      throw Exception('终端目前仅支持 SSH（请将连接方式改为 SSH）');
+    }
+    return s.openShell(cols: cols, rows: rows);
+  }
 
   /// 从路由器配置 + 现网 iptables 合并补齐本机封禁列表（只增不删、不覆盖已有备注）。
   ///
