@@ -3,9 +3,11 @@ library;
 
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:dartssh2/dartssh2.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:material_ui/material_ui.dart';
 import 'package:xterm/xterm.dart';
 
@@ -31,6 +33,7 @@ class TerminalPage extends StatefulWidget {
 class _TerminalPageState extends State<TerminalPage> {
   late final Terminal _terminal;
   final TerminalController _termController = TerminalController();
+  final FocusNode _focusNode = FocusNode(debugLabel: 'ssh-terminal');
 
   SSHSession? _shell;
   StreamSubscription<Uint8List>? _stdoutSub;
@@ -42,6 +45,16 @@ class _TerminalPageState extends State<TerminalPage> {
 
   AppController get _c => widget.controller;
 
+  TerminalTargetPlatform get _termPlatform {
+    if (kIsWeb) return TerminalTargetPlatform.unknown;
+    if (Platform.isWindows) return TerminalTargetPlatform.windows;
+    if (Platform.isMacOS) return TerminalTargetPlatform.macos;
+    if (Platform.isLinux) return TerminalTargetPlatform.linux;
+    if (Platform.isAndroid) return TerminalTargetPlatform.android;
+    if (Platform.isIOS) return TerminalTargetPlatform.ios;
+    return TerminalTargetPlatform.unknown;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -49,10 +62,12 @@ class _TerminalPageState extends State<TerminalPage> {
       maxLines: 10000,
       onOutput: _onTermOutput,
       onResize: _onTermResize,
+      platform: _termPlatform,
     );
     _c.sessionTick.addListener(_onSessionTick);
     if (widget.active) {
       unawaited(_ensureShell());
+      _requestTerminalFocus();
     }
   }
 
@@ -61,6 +76,7 @@ class _TerminalPageState extends State<TerminalPage> {
     _c.sessionTick.removeListener(_onSessionTick);
     unawaited(_tearDownShell());
     _termController.dispose();
+    _focusNode.dispose();
     super.dispose();
   }
 
@@ -73,7 +89,16 @@ class _TerminalPageState extends State<TerminalPage> {
     }
     if (widget.active && !oldWidget.active) {
       unawaited(_ensureShell());
+      _requestTerminalFocus();
     }
+  }
+
+  void _requestTerminalFocus() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !widget.active) return;
+      if (!_focusNode.canRequestFocus) return;
+      _focusNode.requestFocus();
+    });
   }
 
   void _onSessionTick() {
@@ -151,6 +176,7 @@ class _TerminalPageState extends State<TerminalPage> {
         (data) => _terminal.write(utf8.decode(data, allowMalformed: true)),
       );
       _c.log('[TTY] 已打开交互式 shell ${_c.profile.username}@${_c.profile.host}');
+      _requestTerminalFocus();
     } catch (e) {
       _error = '$e';
       _c.log('[TTY] 打开失败：$e');
@@ -263,6 +289,7 @@ class _TerminalPageState extends State<TerminalPage> {
                     : TerminalView(
                         _terminal,
                         controller: _termController,
+                        focusNode: _focusNode,
                         autofocus: widget.active,
                         backgroundOpacity: 0,
                         theme: _terminalTheme,

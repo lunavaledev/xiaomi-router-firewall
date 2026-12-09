@@ -36,6 +36,18 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   Widget build(BuildContext context) {
+    final pages = <Widget>[
+      BlockListPage(controller: c),
+      RulesPage(controller: c),
+      ArpPage(controller: c),
+      ConntrackPage(controller: c, active: _index == 3),
+      TerminalPage(controller: c, active: _index == 4),
+      LogsPage(controller: c, active: _index == 5),
+      WanHealthPage(controller: c, active: _index == 6),
+      BasicInfoPage(controller: c),
+      SnPasswordPage(controller: c),
+    ];
+
     return Scaffold(
       body: Row(
         children: [
@@ -52,15 +64,11 @@ class _HomeShellState extends State<HomeShell> {
                   child: IndexedStack(
                     index: _index,
                     children: [
-                      BlockListPage(controller: c),
-                      RulesPage(controller: c),
-                      ArpPage(controller: c),
-                      ConntrackPage(controller: c, active: _index == 3),
-                      TerminalPage(controller: c, active: _index == 4),
-                      LogsPage(controller: c, active: _index == 5),
-                      WanHealthPage(controller: c, active: _index == 6),
-                      BasicInfoPage(controller: c),
-                      SnPasswordPage(controller: c),
+                      for (var i = 0; i < pages.length; i++)
+                        ExcludeFocus(
+                          excluding: i != _index,
+                          child: pages[i],
+                        ),
                     ],
                   ),
                 ),

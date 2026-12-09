@@ -44,7 +44,9 @@ dependencies:
   flutter_echarts: ^2.5.0
   webview_flutter: ^4.14.1
   flutter_local_notifications: ^23.0.0
-  xterm: 4.0.0
+  # 本地副本：修复 Windows 下 TextInput 缺 viewId 导致只能输入回车的问题。
+  xterm:
+    path: third_party/xterm
 
 dev_dependencies:
   flutter_test:
