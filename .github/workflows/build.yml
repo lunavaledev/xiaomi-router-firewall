@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -62,7 +62,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # Flutter master 含 engine 测试金图，路径远超 Windows MAX_PATH；
       # 不开启 longpaths 时 git checkout 会以 Filename too long 失败。
@@ -167,7 +167,7 @@ jobs:
             "XiaomiRouterFirewall-macos-arm64.dmg"
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xiaomi-router-firewall-${{ matrix.artifact_name }}
           path: |
@@ -186,7 +186,7 @@ jobs:
       contents: write
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
