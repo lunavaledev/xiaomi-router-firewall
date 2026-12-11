@@ -230,9 +230,9 @@ class AppTheme {
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(AppTokens.radiusSm)),
       ),
       dataTableTheme: DataTableThemeData(
-        headingRowHeight: 34,
-        dataRowMinHeight: 34,
-        dataRowMaxHeight: 40,
+        headingRowHeight: 28,
+        dataRowMinHeight: 28,
+        dataRowMaxHeight: 30,
         horizontalMargin: 8,
         columnSpacing: 18,
         headingTextStyle: TextStyle(

@@ -68,10 +68,12 @@ class AppLogo extends StatelessWidget {
 
 /// 表格操作列紧凑 IconButton 样式。
 const compactIconButtonStyle = ButtonStyle(
-  visualDensity: VisualDensity.compact,
+  visualDensity: VisualDensity(horizontal: -4, vertical: -4),
   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-  padding: WidgetStatePropertyAll(EdgeInsets.all(4)),
-  minimumSize: WidgetStatePropertyAll(Size(28, 28)),
+  padding: WidgetStatePropertyAll(EdgeInsets.all(2)),
+  minimumSize: WidgetStatePropertyAll(Size(24, 24)),
+  maximumSize: WidgetStatePropertyAll(Size(24, 24)),
+  fixedSize: WidgetStatePropertyAll(Size(24, 24)),
 );
 
 /// 弹性列宽度：父宽减去固定列预留，保证表格能横向拉满。

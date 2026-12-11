@@ -11,7 +11,6 @@ import '../../models/models.dart';
 import '../../services/app_controller.dart';
 import '../../services/block_list_rules.dart';
 import '../../services/domain_string_rules.dart';
-import '../../services/firewall_service.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 
@@ -60,7 +59,6 @@ class BlockListPage extends StatelessWidget {
         : enabledIps.fold<int>(0, (s, t) => s + snap.hitPackets(t.ip)) +
             enabledDomains.fold<int>(0, (s, t) => s + DomainStringRules.hitPackets(snap, t));
 
-    // 统计 + 列表占上方弹性空间，持久化文件固定贴底，避免中间留白。
     return Padding(
       padding: AppTokens.pagePadding,
       child: Column(
@@ -149,39 +147,6 @@ class BlockListPage extends StatelessWidget {
           const SizedBox(height: 10),
           Expanded(
             child: _BlockListsPane(host: this, controller: c),
-          ),
-          const SizedBox(height: 10),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              // 矮窗口压缩持久化预览，给上方列表留空间。
-              final monoMax = MediaQuery.sizeOf(context).height < 760 ? 110.0 : 160.0;
-              return SectionCard(
-                title: '开机持久化',
-                padding: AppTokens.sectionPadding,
-                actions: [
-                  OutlinedButton.icon(
-                    onPressed: c.busy ? null : () => c.resyncPersistence(),
-                    icon: const Icon(Icons.save_alt, size: 16),
-                    label: const Text('同步写入'),
-                  ),
-                  const SizedBox(width: 8),
-                  OutlinedButton.icon(
-                    onPressed: c.busy ? null : () => c.reloadFirewall(),
-                    icon: const Icon(Icons.restart_alt, size: 16),
-                    label: const Text('重新加载'),
-                  ),
-                ],
-                child: MonoBlock(
-                  snap?.firewallUser.isNotEmpty == true
-                      ? snap!.firewallUser
-                      : FirewallService.renderPersistenceBlockStatic(
-                          targets.where((e) => e.enabled).toList(),
-                          domains: c.domains.where((e) => e.enabled).toList(),
-                        ),
-                  maxHeight: monoMax,
-                ),
-              );
-            },
           ),
         ],
       ),
@@ -686,17 +651,18 @@ class _TargetTable extends StatelessWidget {
     // 表格按内容收缩会在右侧留白；强制至少占满父宽度，备注列吃掉多余空间。
     return StretchWidth(
       builder: (context, avail) {
-        // IP≈150 + FORWARD/持久化/命中≈220 + 操作≈150 + 边距/间距≈80
-        final noteWidth = flexColumnWidth(avail, reserved: 600, min: 180, max: 1200);
+        // IP≈150 + 添加时间≈140 + FORWARD/持久化/命中≈220 + 操作≈150 + 边距/间距≈80
+        final noteWidth = flexColumnWidth(avail, reserved: 740, min: 140, max: 1200);
         return DataTable(
-          headingRowHeight: 34,
-          dataRowMinHeight: 34,
-          dataRowMaxHeight: 40,
+          headingRowHeight: 28,
+          dataRowMinHeight: 28,
+          dataRowMaxHeight: 30,
           horizontalMargin: 8,
           columnSpacing: 22,
           columns: const [
             DataColumn(label: Text('IP 地址')),
             DataColumn(label: Text('备注')),
+            DataColumn(label: Text('添加时间')),
             DataColumn(label: Text('生效')),
             DataColumn(label: Text('持久化')),
             DataColumn(label: Text('命中')),
@@ -724,6 +690,10 @@ class _TargetTable extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 12, color: t.note.isEmpty ? muted : null)),
+                )),
+                DataCell(Text(
+                  formatYmdHms(t.createdAt),
+                  style: TextStyle(fontSize: 12, color: muted, fontFamily: 'Menlo'),
                 )),
                 DataCell(_mark(snap?.forwardBlocked(t.ip), context)),
                 DataCell(_mark(snap?.persisted(t.ip), context)),
@@ -1090,16 +1060,17 @@ class _DomainTable extends StatelessWidget {
 
     return StretchWidth(
       builder: (context, avail) {
-        final noteWidth = flexColumnWidth(avail, reserved: 640, min: 120, max: 800);
+        final noteWidth = flexColumnWidth(avail, reserved: 780, min: 100, max: 800);
         return DataTable(
-          headingRowHeight: 34,
-          dataRowMinHeight: 34,
-          dataRowMaxHeight: 44,
+          headingRowHeight: 28,
+          dataRowMinHeight: 28,
+          dataRowMaxHeight: 30,
           horizontalMargin: 8,
           columnSpacing: 18,
           columns: const [
             DataColumn(label: Text('域名')),
             DataColumn(label: Text('备注')),
+            DataColumn(label: Text('添加时间')),
             DataColumn(label: Text('通道')),
             DataColumn(label: Text('运行时')),
             DataColumn(label: Text('持久化')),
@@ -1128,6 +1099,10 @@ class _DomainTable extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(fontSize: 12, color: t.note.isEmpty ? muted : null)),
+                  )),
+                  DataCell(Text(
+                    formatYmdHms(t.createdAt),
+                    style: TextStyle(fontSize: 12, color: muted, fontFamily: 'Menlo'),
                   )),
                   DataCell(_channelChips(context, t)),
                   DataCell(_domainMark(

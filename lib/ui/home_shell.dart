@@ -13,6 +13,7 @@ import 'pages/connection_page.dart';
 import 'pages/basic_info_page.dart';
 import 'pages/conntrack_page.dart';
 import 'pages/logs_page.dart';
+import 'pages/persistence_page.dart';
 import 'pages/rules_page.dart';
 import 'pages/sn_password_page.dart';
 import 'pages/terminal_page.dart';
@@ -38,12 +39,13 @@ class _HomeShellState extends State<HomeShell> {
   Widget build(BuildContext context) {
     final pages = <Widget>[
       BlockListPage(controller: c),
+      PersistencePage(controller: c),
       RulesPage(controller: c),
       ArpPage(controller: c),
-      ConntrackPage(controller: c, active: _index == 3),
-      TerminalPage(controller: c, active: _index == 4),
-      LogsPage(controller: c, active: _index == 5),
-      WanHealthPage(controller: c, active: _index == 6),
+      ConntrackPage(controller: c, active: _index == 4),
+      TerminalPage(controller: c, active: _index == 5),
+      LogsPage(controller: c, active: _index == 6),
+      WanHealthPage(controller: c, active: _index == 7),
       BasicInfoPage(controller: c),
       SnPasswordPage(controller: c),
     ];
@@ -116,6 +118,7 @@ class _SideNav extends StatelessWidget {
     final muted = SemanticColors.muted(context);
     final items = const [
       (Icons.shield_outlined, '封禁列表'),
+      (Icons.save_outlined, '持久化'),
       (Icons.dns_outlined, '现网规则'),
       (Icons.lan_outlined, 'ARP / 接口'),
       (Icons.hub_outlined, '实时连接'),
@@ -192,7 +195,7 @@ class _SideNav extends StatelessWidget {
                         onTap: () => onSelect(i),
                         badge: i == 0
                             ? badge
-                            : i == 7 && controller.updateAvailable
+                            : i == 8 && controller.updateAvailable
                                 ? 1
                                 : null,
                       ),
