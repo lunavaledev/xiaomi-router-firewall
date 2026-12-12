@@ -352,18 +352,27 @@ class _BlockListsPaneState extends State<_BlockListsPane> with SingleTickerProvi
     final targets = c.targets;
     final onIp = _tabs.index == 0;
     final q = _query.trim().toLowerCase();
-    final filteredTargets = q.isEmpty
-        ? targets
-        : targets
-            .where((t) =>
-                t.ip.toLowerCase().contains(q) || t.note.toLowerCase().contains(q))
-            .toList();
-    final filteredDomains = q.isEmpty
-        ? c.domains
-        : c.domains
-            .where((t) =>
-                t.domain.toLowerCase().contains(q) || t.note.toLowerCase().contains(q))
-            .toList();
+    // 按添加时间新→旧；同秒再按 IP/域名稳定排序。
+    final filteredTargets = (q.isEmpty
+            ? List<BlockTarget>.from(targets)
+            : targets
+                .where((t) =>
+                    t.ip.toLowerCase().contains(q) || t.note.toLowerCase().contains(q))
+                .toList())
+          ..sort((a, b) {
+            final byTime = b.createdAt.compareTo(a.createdAt);
+            return byTime != 0 ? byTime : a.ip.compareTo(b.ip);
+          });
+    final filteredDomains = (q.isEmpty
+            ? List<DomainBlock>.from(c.domains)
+            : c.domains
+                .where((t) =>
+                    t.domain.toLowerCase().contains(q) || t.note.toLowerCase().contains(q))
+                .toList())
+          ..sort((a, b) {
+            final byTime = b.createdAt.compareTo(a.createdAt);
+            return byTime != 0 ? byTime : a.domain.compareTo(b.domain);
+          });
 
     final toolbarBtnStyle = OutlinedButton.styleFrom(
       visualDensity: VisualDensity.compact,
