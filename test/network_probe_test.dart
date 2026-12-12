@@ -21,6 +21,12 @@ void main() {
       expect(NetworkProbe.isPhysicalIface('eth0'), isTrue);
       expect(NetworkProbe.isPhysicalIface('utun1024'), isFalse);
     });
+
+    test('名字兜底识别 VMware / Mihomo', () {
+      expect(NetworkProbe.isVirtualIface('Mihomo'), isTrue);
+      expect(NetworkProbe.isVirtualIface('VMware Network Adapter VMnet1'), isTrue);
+      expect(NetworkProbe.isVirtualIface('VMware Network Adapter VMnet8'), isTrue);
+    });
   });
 
   group('局域网网关过滤', () {

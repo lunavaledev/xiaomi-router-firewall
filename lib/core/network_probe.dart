@@ -33,6 +33,12 @@ class GatewayHit {
 }
 
 class NetworkProbe {
+  /// Windows Get-NetAdapter 结果缓存（别名小写 → 是否虚拟）。
+  static final Map<String, bool> _winVirtualByAlias = {};
+  static DateTime? _winHintsAt;
+  static const _winHintsTtl = Duration(seconds: 30);
+  static Future<void>? _winHintsInflight;
+
   /// 执行系统命令并返回 stdout（失败返回空串）。
   static Future<String> _run(String exe, List<String> args,
       {Duration timeout = const Duration(seconds: 8)}) async {
@@ -44,11 +50,74 @@ class NetworkProbe {
     }
   }
 
-  /// 虚拟 / VPN / 隧道类网卡名判定（跨平台启发式）。
+  /// 用 Get-NetAdapter 刷新 Windows 虚拟网卡标记缓存。
+  static Future<void> _refreshWindowsAdapterHints({bool force = false}) async {
+    if (!Platform.isWindows) return;
+    final now = DateTime.now();
+    if (!force &&
+        _winHintsAt != null &&
+        now.difference(_winHintsAt!) < _winHintsTtl &&
+        _winVirtualByAlias.isNotEmpty) {
+      return;
+    }
+    final inflight = _winHintsInflight;
+    if (inflight != null) {
+      await inflight;
+      return;
+    }
+    final future = () async {
+      final out = await _run('powershell.exe', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        r"""
+Get-NetAdapter -ErrorAction SilentlyContinue |
+  ForEach-Object {
+    $v = [bool]($_.Virtual -or -not $_.HardwareInterface)
+    "{0}`t{1}" -f $_.Name, $v
+  }
+""",
+      ], timeout: const Duration(seconds: 15));
+      if (out.trim().isEmpty) return;
+      final next = <String, bool>{};
+      for (final line in out.split(RegExp(r'\r?\n'))) {
+        final cols = line.trim().split('\t');
+        if (cols.length < 2) continue;
+        final alias = cols[0].trim();
+        if (alias.isEmpty) continue;
+        final raw = cols[1].trim().toLowerCase();
+        final virtual = raw == 'true' || raw == '1';
+        next[alias.toLowerCase()] = virtual;
+      }
+      if (next.isEmpty) return;
+      _winVirtualByAlias
+        ..clear()
+        ..addAll(next);
+      _winHintsAt = DateTime.now();
+    }();
+    _winHintsInflight = future;
+    try {
+      await future;
+    } finally {
+      if (identical(_winHintsInflight, future)) {
+        _winHintsInflight = null;
+      }
+    }
+  }
+
+  /// 虚拟 / VPN / 隧道类网卡判定：Windows 优先系统标记，否则名字启发式。
   static bool isVirtualIface(String? name) {
     if (name == null || name.trim().isEmpty) return false;
     final n = name.trim().toLowerCase();
 
+    final cached = _winVirtualByAlias[n];
+    if (cached != null) return cached;
+
+    return _isVirtualIfaceByName(n);
+  }
+
+  /// 虚拟 / VPN / 隧道类网卡名判定（跨平台启发式兜底）。
+  static bool _isVirtualIfaceByName(String n) {
     const prefixes = [
       'utun',
       'tun',
@@ -101,10 +170,14 @@ class NetworkProbe {
       'tailscale',
       'nordlynx',
       'hyper-v',
+      'hyperv',
       'vethernet',
       'teredo',
       'isatap',
       'loopback',
+      'vmware',
+      'vmnet',
+      'mihomo',
     ];
     for (final k in needles) {
       if (n.contains(k)) return true;
@@ -268,6 +341,7 @@ class NetworkProbe {
 
   static Future<GatewayHit?> _gatewayWindows() async {
     final hits = <GatewayHit>[];
+    await _refreshWindowsAdapterHints();
 
     final ps = await _run('powershell.exe', [
       '-NoProfile',
@@ -308,6 +382,9 @@ Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction Sil
   static Future<List<LocalIface>> localInterfaces({bool includeVirtual = true}) async {
     final list = <LocalIface>[];
     try {
+      if (Platform.isWindows) {
+        await _refreshWindowsAdapterHints();
+      }
       final nis = await NetworkInterface.list(includeLoopback: false, type: InternetAddressType.IPv4);
       for (final ni in nis) {
         final virtual = isVirtualIface(ni.name);
