@@ -18,6 +18,7 @@ import '../services/firewall_service.dart';
 import '../services/hit_monitor.dart';
 import '../services/state_store.dart';
 import '../services/system_notifier.dart';
+import '../services/wan_public_ip_history.dart';
 import '../services/wan_uptime_history.dart';
 
 /// UI 切片通知源：只 bump 关心该切片的子树，避免 1s 刷新整树闪烁。
@@ -154,6 +155,13 @@ class AppController extends ChangeNotifier {
   bool _wanProbeInFlight = false;
   bool? lastPublicOnline;
 
+  /// 公网出口 IP（探测 / WAN 口公网地址）；变化写入 [wanPublicIpHistory]。
+  final WanPublicIpHistory wanPublicIpHistory = WanPublicIpHistory();
+  String publicIp = '';
+  bool _publicIpProbeInFlight = false;
+  DateTime? _lastPublicIpProbeAt;
+  static const _publicIpProbeEvery = Duration(seconds: 60);
+
   /// 公网历史图 UI 节流（探测与落库仍按 5s；图表不必每次重绘）。
   static const _wanUptimeUiEvery = Duration(seconds: 15);
   DateTime? _lastWanUptimeUiAt;
@@ -191,6 +199,8 @@ class AppController extends ChangeNotifier {
     targets = state.targets;
     domains = state.domains;
     await wanUptime.load();
+    await wanPublicIpHistory.load();
+    publicIp = wanPublicIpHistory.currentIp;
     wanUptimeTick.bump();
     // 本机列表为空时不预填示例目标：优先等连接成功后从路由器
     // /etc/firewall.user 受管块回填（换机 / 清本地数据场景）。
@@ -348,6 +358,8 @@ class AppController extends ChangeNotifier {
     wanTxBps = 0;
     wanSpeedReady = false;
     lastPublicOnline = null;
+    // publicIp / 历史保留跨会话；仅清探测节流。
+    _lastPublicIpProbeAt = null;
     _prevWanRx = null;
     _prevWanTx = null;
     _prevWanAt = null;
@@ -387,6 +399,7 @@ class AppController extends ChangeNotifier {
     _prevWanRx = rx;
     _prevWanTx = tx;
     _prevWanAt = at;
+    _maybeRecordPublicIpFromWan(at);
 
     if (prevRx == null || prevTx == null || prevAt == null || prevIface != iface) {
       wanSpeedReady = false;
@@ -504,6 +517,7 @@ class AppController extends ChangeNotifier {
   /// 退出前落盘（公网采样等）。可重复调用。
   Future<void> persistForShutdown() async {
     await wanUptime.flush();
+    await wanPublicIpHistory.flush();
   }
 
   Future<void> disconnect() async {
@@ -863,6 +877,10 @@ class AppController extends ChangeNotifier {
     // 平时节流落盘；关闭/退出走 flush。
     unawaited(wanUptime.save());
 
+    if (online) {
+      unawaited(_probePublicIp());
+    }
+
     if (!uiAttentive) return;
     final now = DateTime.now();
     final dueUi = _lastWanUptimeUiAt == null ||
@@ -872,6 +890,68 @@ class AppController extends ChangeNotifier {
       wanUptimeTick.bump();
     }
     if (changed) _emitWan();
+  }
+
+  /// WAN 口已是公网地址时，直接记入变化历史（免 HTTP 探测）。
+  void _maybeRecordPublicIpFromWan(DateTime at) {
+    final candidate = WanPublicIpHistory.publicLookingIp(wanIp);
+    if (candidate == null) return;
+    _applyPublicIp(at, candidate);
+  }
+
+  /// 经路由器出口探测真实公网 IPv4（约 60 秒一次）。
+  Future<void> _probePublicIp({bool force = false}) async {
+    if (_publicIpProbeInFlight || !connected || _session == null) return;
+    if (busy || _reconnectInFlight) return;
+    final now = DateTime.now();
+    if (!force &&
+        _lastPublicIpProbeAt != null &&
+        now.difference(_lastPublicIpProbeAt!) < _publicIpProbeEvery) {
+      return;
+    }
+    _publicIpProbeInFlight = true;
+    _lastPublicIpProbeAt = now;
+    try {
+      final r = await _session!.run(
+        r'''
+_found=""
+for _u in "http://4.ipw.cn" "http://ipv4.icanhazip.com" "http://ip.sb"; do
+  _ip=$(uclient-fetch -qO- -T 3 "$_u" 2>/dev/null) \
+    || _ip=$(wget -qO- -T 3 "$_u" 2>/dev/null) \
+    || _ip=$(curl -4 -fsS --max-time 3 "$_u" 2>/dev/null) \
+    || _ip=""
+  _ip=$(printf '%s' "$_ip" | tr -d '\r\n\t ')
+  case "$_ip" in
+    [0-9]*.[0-9]*.[0-9]*.[0-9]*) _found="$_ip"; break ;;
+  esac
+done
+printf '%s\n' "$_found"
+''',
+        silent: !echoRemoteCommands,
+        timeout: const Duration(seconds: 12),
+      );
+      final ip = WanPublicIpHistory.parseProbeOutput(r.combined);
+      if (ip != null) {
+        _applyPublicIp(DateTime.now(), ip);
+      }
+    } catch (_) {
+      // 探测失败时保留上次公网 IP。
+    } finally {
+      _publicIpProbeInFlight = false;
+    }
+  }
+
+  void _applyPublicIp(DateTime at, String ip) {
+    final changed = wanPublicIpHistory.record(at, ip);
+    if (publicIp != ip) {
+      publicIp = ip;
+      _emitWan();
+      wanUptimeTick.bump();
+    }
+    if (changed) {
+      unawaited(wanPublicIpHistory.save());
+      wanUptimeTick.bump();
+    }
   }
 
   /// 规则内容指纹（忽略 takenAt）：未变则跳过整树 rebuild。

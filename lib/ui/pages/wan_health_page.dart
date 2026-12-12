@@ -1,9 +1,11 @@
 /// 公网健康页：近 24h 连通时间线与探测状态。
 library;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../services/app_controller.dart';
+import '../../services/wan_public_ip_history.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 import '../widgets/wan_uptime_chart.dart';
@@ -51,6 +53,7 @@ class _WanHealthPageState extends State<WanHealthPage> {
     final series = c.wanUptime.series();
     final times = c.wanUptime.seriesTimes();
     final outages = c.wanUptime.outages();
+    final ipChanges = c.wanPublicIpHistory.recentChanges(limit: 8);
     final onlineNow = c.lastPublicOnline;
 
     return SingleChildScrollView(
@@ -60,38 +63,18 @@ class _WanHealthPageState extends State<WanHealthPage> {
         children: [
           SectionCard(
             title: '当前状态',
+            subtitle: c.connected ? '连通约 5 秒 · IP 约 60 秒' : null,
             child: !c.connected
                 ? const EmptyState(
                     icon: Icons.public_off_outlined,
                     title: '尚未连接路由器',
                     hint: '连接路由器后显示。',
                   )
-                : Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      InfoRow(
-                        label: '公网连通',
-                        value: onlineNow == null
-                            ? '正在探测…'
-                            : (onlineNow ? '有网' : '无网'),
-                      ),
-                      const SizedBox(height: 10),
-                      Divider(color: SemanticColors.border(context)),
-                      const SizedBox(height: 10),
-                      const InfoRow(
-                        label: '探测频率',
-                        value: '约 5 秒',
-                      ),
-                      const SizedBox(height: 10),
-                      Divider(color: SemanticColors.border(context)),
-                      const SizedBox(height: 10),
-                      InfoRow(
-                        label: 'WAN IP',
-                        value: _wanIpLine(c),
-                        mono: true,
-                        copyable: true,
-                      ),
-                    ],
+                : _StatusStrip(
+                    online: onlineNow,
+                    publicIp: _publicIpLine(c),
+                    publicIpCopyable: c.publicIp.trim().isNotEmpty,
+                    wanLine: _wanIpLine(c),
                   ),
           ),
           const SizedBox(height: 10),
@@ -122,6 +105,22 @@ class _WanHealthPageState extends State<WanHealthPage> {
                 ],
               ],
             ),
+          ),
+          const SizedBox(height: 10),
+          SectionCard(
+            title: '公网 IP 变化',
+            subtitle: ipChanges.isEmpty
+                ? (c.connected ? '采样中，变化后会显示在这里' : '未连接')
+                : '近 ${ipChanges.length} 次记录',
+            child: ipChanges.isEmpty
+                ? EmptyState(
+                    icon: Icons.swap_horiz_outlined,
+                    title: c.connected ? '暂无 IP 变化' : '尚未连接路由器',
+                    hint: c.connected
+                        ? '首次探测到公网 IP 或地址变更后会出现记录。'
+                        : '连接路由器后显示。',
+                  )
+                : _PublicIpChangeList(events: ipChanges),
           ),
         ],
       ),
@@ -166,6 +165,122 @@ class _WanHealthPageState extends State<WanHealthPage> {
     if (ip.isEmpty) return '未能读取 WAN IP';
     final iface = c.wanIface.trim();
     return iface.isEmpty ? ip : '$ip（$iface）';
+  }
+
+  String _publicIpLine(AppController c) {
+    final ip = c.publicIp.trim();
+    if (ip.isEmpty) {
+      return c.lastPublicOnline == false ? '无网，暂不可探测' : '正在探测…';
+    }
+    return ip;
+  }
+}
+
+class _StatusStrip extends StatelessWidget {
+  const _StatusStrip({
+    required this.online,
+    required this.publicIp,
+    required this.publicIpCopyable,
+    required this.wanLine,
+  });
+
+  final bool? online;
+  final String publicIp;
+  final bool publicIpCopyable;
+  final String wanLine;
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = SemanticColors.muted(context);
+    final onlineLabel = online == null ? '探测中' : (online! ? '有网' : '无网');
+    final onlineColor = online == null
+        ? SemanticColors.info(context)
+        : (online!
+            ? SemanticColors.ok(context)
+            : SemanticColors.danger(context));
+
+    return Wrap(
+      spacing: 16,
+      runSpacing: 8,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        StatusPill(
+          dense: true,
+          icon: online == true
+              ? Icons.cloud_done_outlined
+              : (online == false
+                  ? Icons.cloud_off_outlined
+                  : Icons.cloud_sync_outlined),
+          label: onlineLabel,
+          color: onlineColor,
+        ),
+        _InlineFact(
+          label: '公网',
+          value: publicIp,
+          mono: true,
+          copyable: publicIpCopyable,
+          muted: muted,
+        ),
+        _InlineFact(
+          label: 'WAN',
+          value: wanLine,
+          mono: true,
+          copyable: wanLine.trim().isNotEmpty && !wanLine.startsWith('未能'),
+          muted: muted,
+        ),
+      ],
+    );
+  }
+}
+
+class _InlineFact extends StatelessWidget {
+  const _InlineFact({
+    required this.label,
+    required this.value,
+    required this.muted,
+    this.mono = false,
+    this.copyable = false,
+  });
+
+  final String label;
+  final String value;
+  final Color muted;
+  final bool mono;
+  final bool copyable;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(label, style: TextStyle(fontSize: 11.5, color: muted)),
+        const SizedBox(width: 6),
+        SelectableText(
+          value,
+          style: TextStyle(
+            fontSize: 12.5,
+            height: 1.2,
+            fontFamily: mono ? 'Menlo' : null,
+            fontFamilyFallback: mono ? const ['Consolas', 'Courier New'] : null,
+          ),
+        ),
+        if (copyable)
+          IconButton(
+            tooltip: '复制',
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+            onPressed: () async {
+              await Clipboard.setData(ClipboardData(text: value.trim()));
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('已复制$label')),
+              );
+            },
+            icon: const Icon(Icons.copy_outlined, size: 14),
+          ),
+      ],
+    );
   }
 }
 
@@ -277,6 +392,79 @@ class _Chip extends StatelessWidget {
       ),
     );
   }
+}
+
+class _PublicIpChangeList extends StatelessWidget {
+  const _PublicIpChangeList({required this.events});
+
+  final List<WanPublicIpEvent> events;
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = SemanticColors.muted(context);
+    final border = SemanticColors.border(context);
+    final info = SemanticColors.info(context);
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(AppTokens.radiusSm),
+        border: Border.all(color: border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var i = 0; i < events.length; i++) ...[
+            if (i > 0) Divider(height: 12, color: border),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Icon(Icons.circle, size: 7, color: info),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _ymdHm(events[i].at),
+                        style: TextStyle(fontSize: 12, color: muted, height: 1.3),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        events[i].previousIp.isEmpty
+                            ? events[i].ip
+                            : '${events[i].ip}  ←  ${events[i].previousIp}',
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          fontFamily: 'Menlo',
+                          fontFamilyFallback: ['Consolas', 'Courier New'],
+                          height: 1.3,
+                        ),
+                      ),
+                      if (events[i].previousIp.isEmpty)
+                        Text(
+                          '首次记录',
+                          style: TextStyle(fontSize: 11.5, color: muted),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  static String _hm(DateTime t) =>
+      '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+  static String _ymdHm(DateTime t) =>
+      '${t.month.toString().padLeft(2, '0')}-${t.day.toString().padLeft(2, '0')} ${_hm(t)}';
 }
 
 class _OutageList extends StatelessWidget {
