@@ -103,10 +103,28 @@ final _ipv4 = RegExp(
 
 bool _isIpv4(String s) => _ipv4.hasMatch(s.trim());
 
-/// 会话内去重：同一指纹在 [window] 内不重复上报。
+/// DPT → 域名通道标签（DNS / HTTP / HTTPS）；其它端口返回 null。
+String? hitChannelFromDpt(String dpt) {
+  switch (dpt.trim()) {
+    case '53':
+      return 'DNS';
+    case '80':
+      return 'HTTP';
+    case '443':
+      return 'HTTPS';
+    default:
+      return null;
+  }
+}
+
+/// 会话内去重：同一指纹在当前滚动日志窗口内只上报一次。
+///
+/// 路由器侧用 `tail -n N` 拉日志时，时间窗去重会在过期后把仍在缓冲区里的旧行
+/// 再次当成新命中，迅速刷爆本地日志；改为「仍出现在本轮解析结果中则记住」。
 class HitPacketLogDeduper {
   HitPacketLogDeduper({this.window = const Duration(seconds: 3)});
 
+  /// 兼容旧调用；实际以「是否仍在本轮事件集」为准，不再按时间过期。
   final Duration window;
   final Map<String, DateTime> _seen = {};
 
@@ -118,12 +136,13 @@ class HitPacketLogDeduper {
     DateTime? now,
   }) {
     final t = now ?? DateTime.now();
-    final cutoff = t.subtract(window);
-    _seen.removeWhere((_, at) => at.isBefore(cutoff));
+    final list = List<HitPacketEvent>.of(events);
+    final present = <String>{for (final e in list) e.fingerprint};
+    // 已滚出 tail 窗口的指纹可遗忘，避免集合无限涨。
+    _seen.removeWhere((fp, _) => !present.contains(fp));
     final out = <HitPacketEvent>[];
-    for (final e in events) {
-      final prev = _seen[e.fingerprint];
-      if (prev != null && t.difference(prev) < window) continue;
+    for (final e in list) {
+      if (_seen.containsKey(e.fingerprint)) continue;
       _seen[e.fingerprint] = t;
       out.add(e);
     }

@@ -140,13 +140,16 @@ class HitLogEntry {
   }
 }
 
-/// 本地命中日志：默认保留 14 天 / 最多 5000 条。
+/// 本地命中日志：默认保留 14 天 / 最多 2000 条；同目标短窗合并。
 class HitLogHistory {
   static const _prefsKey = 'xrf.hit_log_v2';
   static const _legacyPrefsKey = 'xrf.hit_log_v1';
   static const keep = Duration(days: 14);
-  static const maxEntries = 5000;
+  static const maxEntries = 2000;
   static const saveEvery = Duration(seconds: 15);
+
+  /// 同目标 + 规则 + SRC/DST 在此窗口内合并为一条（累加 delta），减轻刷屏。
+  static const aggregateWindow = Duration(seconds: 5);
 
   final List<HitLogEntry> _entries = [];
   bool _dirty = false;
@@ -230,29 +233,64 @@ class HitLogHistory {
   }
 
   /// 追加内核 LOG 解析出的命中（带来源/目的 IP）。
+  ///
+  /// 同 [target]/[rule]/[srcIp]/[dstIp] 在 [aggregateWindow] 内合并，只涨 delta。
   int recordPackets(Iterable<HitLogEntry> entries, {DateTime? at}) {
     final list = entries.toList();
     if (list.isEmpty) return 0;
     final stamp = at ?? DateTime.now();
+    final stampMs = stamp.millisecondsSinceEpoch;
+    var added = 0;
     for (final e in list) {
-      _entries.add(
-        e.atMs == 0
-            ? HitLogEntry(
-                atMs: stamp.millisecondsSinceEpoch,
-                target: e.target,
-                delta: e.delta,
-                total: e.total,
-                note: e.note,
-                rule: e.rule,
-                srcIp: e.srcIp,
-                dstIp: e.dstIp,
-              )
-            : e,
-      );
+      final next = e.atMs == 0
+          ? HitLogEntry(
+              atMs: stampMs,
+              target: e.target,
+              delta: e.delta,
+              total: e.total,
+              note: e.note,
+              rule: e.rule,
+              srcIp: e.srcIp,
+              dstIp: e.dstIp,
+            )
+          : e;
+      final mergeAt = _findAggregateIndex(next, stampMs);
+      if (mergeAt != null) {
+        final old = _entries[mergeAt];
+        _entries[mergeAt] = HitLogEntry(
+          atMs: stampMs,
+          target: old.target,
+          delta: old.delta + next.delta,
+          total: old.total + next.delta,
+          note: old.note.trim().isNotEmpty ? old.note : next.note,
+          rule: old.rule.trim().isNotEmpty ? old.rule : next.rule,
+          srcIp: old.srcIp,
+          dstIp: old.dstIp,
+        );
+      } else {
+        _entries.add(next);
+        added++;
+      }
     }
     _dirty = true;
     _prune(now: stamp);
-    return list.length;
+    return added;
+  }
+
+  /// 从尾部找可合并条目（同键且未超出聚合窗）。
+  int? _findAggregateIndex(HitLogEntry next, int stampMs) {
+    final windowMs = aggregateWindow.inMilliseconds;
+    for (var i = _entries.length - 1; i >= 0; i--) {
+      final old = _entries[i];
+      if (stampMs - old.atMs > windowMs) break;
+      if (old.target == next.target &&
+          old.rule == next.rule &&
+          old.srcIp == next.srcIp &&
+          old.dstIp == next.dstIp) {
+        return i;
+      }
+    }
+    return null;
   }
 
   Future<void> clear() async {

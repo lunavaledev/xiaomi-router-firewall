@@ -65,6 +65,36 @@ void main() {
     expect(h2.entries.single.rule, '目的');
   });
 
+  test('recordPackets 短窗合并同键命中', () {
+    final h = HitLogHistory();
+    final at = DateTime(2026, 12, 15, 12, 0, 0);
+    const ev = HitPacketEvent(srcIp: '10.0.0.1', dstIp: '8.8.8.8', dpt: '53');
+    h.recordPackets([
+      HitLogEntry.fromPacket(
+        event: ev,
+        target: 'evil.com',
+        rule: 'DNS',
+        at: at,
+      ),
+      HitLogEntry.fromPacket(
+        event: ev,
+        target: 'evil.com',
+        rule: 'DNS',
+        at: at.add(const Duration(seconds: 1)),
+      ),
+      HitLogEntry.fromPacket(
+        event: ev,
+        target: 'evil.com',
+        rule: 'DNS',
+        at: at.add(const Duration(seconds: 2)),
+      ),
+    ], at: at.add(const Duration(seconds: 2)));
+    expect(h.length, 1);
+    expect(h.entries.single.delta, 3);
+    expect(h.entries.single.rule, 'DNS');
+    expect(h.entries.single.target, 'evil.com');
+  });
+
   test('clear 清空并落盘', () async {
     final h = HitLogHistory();
     h.recordAll([

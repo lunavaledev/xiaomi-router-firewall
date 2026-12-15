@@ -379,89 +379,114 @@ class _HitLogList extends StatelessWidget {
     fontSize: 12.5,
   );
 
+  static const _rowH = 30.0;
+  static const _headH = 28.0;
+
   @override
   Widget build(BuildContext context) {
     final muted = SemanticColors.muted(context);
     final danger = SemanticColors.danger(context);
+    final divider = Theme.of(context).dividerColor.withValues(alpha: 0.35);
 
-    return SingleChildScrollView(
-      child: StretchWidth(
-        builder: (context, avail) {
-          // 时间≈100 + 目标≈130 + 来源≈130 + 目的≈130 + 规则≈56 + 新增≈64 + 边距≈80；备注吃剩余。
-          final noteWidth =
-              flexColumnWidth(avail, reserved: 690, min: 80, max: 1200);
-          return DataTable(
-            headingRowHeight: 28,
-            dataRowMinHeight: 28,
-            dataRowMaxHeight: 30,
-            horizontalMargin: 8,
-            columnSpacing: 18,
-            columns: const [
-              DataColumn(label: Text('时间')),
-              DataColumn(label: Text('目标')),
-              DataColumn(label: Text('来源 IP')),
-              DataColumn(label: Text('目的 IP')),
-              DataColumn(label: Text('规则')),
-              DataColumn(label: Text('备注')),
-              DataColumn(label: Text('新增'), numeric: true),
-            ],
-            rows: [
-              for (final e in entries)
-                DataRow(
-                  cells: [
-                    DataCell(Text(
-                      formatHitLogTime(e.at),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: muted,
-                        fontFamily: 'Menlo',
-                      ),
-                    )),
-                    DataCell(SelectableText(
-                      e.target,
-                      maxLines: 1,
-                      style: _mono,
-                    )),
-                    DataCell(SelectableText(
-                      e.srcIp.trim().isEmpty ? '—' : e.srcIp,
-                      maxLines: 1,
-                      style: _mono.copyWith(
-                        color: e.srcIp.trim().isEmpty ? muted : null,
-                      ),
-                    )),
-                    DataCell(SelectableText(
-                      e.dstIp.trim().isEmpty ? '—' : e.dstIp,
-                      maxLines: 1,
-                      style: _mono.copyWith(
-                        color: e.dstIp.trim().isEmpty ? muted : null,
-                      ),
-                    )),
-                    DataCell(Text(
-                      e.ruleLabel.isEmpty ? '—' : e.ruleLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: e.ruleLabel.isEmpty ? muted : null,
-                      ),
-                    )),
-                    DataCell(SizedBox(
-                      width: noteWidth,
-                      child: Text(
-                        e.note.trim().isEmpty ? '—' : e.note.trim(),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: e.note.trim().isEmpty ? muted : null,
-                        ),
-                      ),
-                    )),
-                    DataCell(Text(
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // 时间100 + 目标130 + 来源130 + 目的130 + 规则56 + 新增64 + 边距≈80；备注吃剩余。
+        final noteW =
+            flexColumnWidth(constraints.maxWidth, reserved: 690, min: 80, max: 1200);
+        Widget cell(
+          String text, {
+          double? width,
+          TextStyle? style,
+          bool selectable = false,
+          int flex = 0,
+          TextAlign align = TextAlign.left,
+        }) {
+          final child = selectable
+              ? SelectableText(
+                  text,
+                  maxLines: 1,
+                  style: style ?? _mono,
+                )
+              : Text(
+                  text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: align,
+                  style: style ??
+                      const TextStyle(fontSize: 12, height: 1.2),
+                );
+          if (width != null) {
+            return SizedBox(width: width, child: child);
+          }
+          if (flex > 0) {
+            return Expanded(flex: flex, child: child);
+          }
+          return child;
+        }
+
+        Widget row(HitLogEntry e) {
+          final rule = e.ruleLabel;
+          final note = e.note.trim();
+          return SizedBox(
+            height: _rowH,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Row(
+                children: [
+                  cell(
+                    formatHitLogTime(e.at),
+                    width: 100,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: muted,
+                      fontFamily: 'Menlo',
+                    ),
+                  ),
+                  const SizedBox(width: 18),
+                  cell(e.target, width: 130, selectable: true),
+                  const SizedBox(width: 18),
+                  cell(
+                    e.srcIp.trim().isEmpty ? '—' : e.srcIp,
+                    width: 130,
+                    selectable: true,
+                    style: _mono.copyWith(
+                      color: e.srcIp.trim().isEmpty ? muted : null,
+                    ),
+                  ),
+                  const SizedBox(width: 18),
+                  cell(
+                    e.dstIp.trim().isEmpty ? '—' : e.dstIp,
+                    width: 130,
+                    selectable: true,
+                    style: _mono.copyWith(
+                      color: e.dstIp.trim().isEmpty ? muted : null,
+                    ),
+                  ),
+                  const SizedBox(width: 18),
+                  cell(
+                    rule.isEmpty ? '—' : rule,
+                    width: 56,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: rule.isEmpty ? muted : null,
+                    ),
+                  ),
+                  const SizedBox(width: 18),
+                  cell(
+                    note.isEmpty ? '—' : note,
+                    width: noteW,
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: note.isEmpty ? muted : null,
+                    ),
+                  ),
+                  const SizedBox(width: 18),
+                  SizedBox(
+                    width: 64,
+                    child: Text(
                       '+${e.delta}',
                       maxLines: 1,
+                      textAlign: TextAlign.right,
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w700,
@@ -469,13 +494,61 @@ class _HitLogList extends StatelessWidget {
                         fontFamily: 'Menlo',
                         fontFamilyFallback: const ['Consolas', 'Courier New'],
                       ),
-                    )),
-                  ],
-                ),
-            ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
           );
-        },
-      ),
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            SizedBox(
+              height: _headH,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                child: DefaultTextStyle(
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: muted,
+                  ),
+                  child: const Row(
+                    children: [
+                      SizedBox(width: 100, child: Text('时间')),
+                      SizedBox(width: 18),
+                      SizedBox(width: 130, child: Text('目标')),
+                      SizedBox(width: 18),
+                      SizedBox(width: 130, child: Text('来源 IP')),
+                      SizedBox(width: 18),
+                      SizedBox(width: 130, child: Text('目的 IP')),
+                      SizedBox(width: 18),
+                      SizedBox(width: 56, child: Text('规则')),
+                      SizedBox(width: 18),
+                      Expanded(child: Text('备注')),
+                      SizedBox(width: 18),
+                      SizedBox(
+                        width: 64,
+                        child: Text('新增', textAlign: TextAlign.right),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            Divider(height: 1, thickness: 1, color: divider),
+            Expanded(
+              child: ListView.builder(
+                itemExtent: _rowH,
+                itemCount: entries.length,
+                itemBuilder: (context, i) => row(entries[i]),
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }

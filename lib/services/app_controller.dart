@@ -1245,10 +1245,14 @@ printf '%s\n' "$_found"
         log('[OK] 快照已更新（${s.rules.length} 条规则）。');
       }
 
-      // 命中增量 → 系统通知（后台隐藏窗口时也能提醒）
-      if (contentChanged) unawaited(_emitHitNotifications(snapshot!));
-      // 内核 LOG → 命中日志（带来源/目的 IP；与计数指纹无关）
-      _ingestHitPacketLogs(snapshot!);
+      // 命中差分：通知节流；内核 LOG 写入本地命中日志（含域名通道归因）
+      final hitResult = contentChanged
+          ? _hitMonitor.observeSamples(_enabledHitSamples(snapshot!))
+          : HitObserveResult.empty;
+      if (hitResult.alerts.isNotEmpty) {
+        unawaited(_emitHitNotifications(hitResult.alerts));
+      }
+      _ingestHitPacketLogs(snapshot!, counterHits: hitResult.hits);
 
       // 按切片通知：计数变化只打 snapshot；健康变化只打 session
       if (contentChanged) _emitSnapshot();
@@ -1746,18 +1750,21 @@ printf '%s\n' "$_found"
     _ingestHitPacketLogs(snap);
   }
 
-  Future<void> _emitHitNotifications(Snapshot snap) async {
-    final result = _hitMonitor.observeSamples(_enabledHitSamples(snap));
-    // 本地命中日志改由内核 LOG 提供 SRC/DST；计数差分只驱动通知
-    if (result.alerts.isEmpty) return;
-    for (final a in result.alerts) {
+  Future<void> _emitHitNotifications(List<HitAlert> alerts) async {
+    if (alerts.isEmpty) return;
+    for (final a in alerts) {
       log('[HIT] ${a.body}');
     }
-    await _notifier.showHitAlerts(result.alerts);
+    await _notifier.showHitAlerts(alerts);
   }
 
   /// 解析快照中的 XRF: 内核日志，写入本地命中日志（含 SRC/DST）。
-  void _ingestHitPacketLogs(Snapshot snap) {
+  ///
+  /// 域名命中按 DPT 归因到 DNS/HTTP/HTTPS；能唯一对应或本轮计数上涨时写入域名目标。
+  void _ingestHitPacketLogs(
+    Snapshot snap, {
+    List<HitAlert> counterHits = const [],
+  }) {
     final parsed = parseHitPacketLog(snap.hitLogText);
     if (!_hitPacketLogPrimed) {
       // 连接后首轮只建去重基线，避免历史 dmesg 刷屏
@@ -1776,32 +1783,36 @@ printf '%s\n' "$_found"
       for (final t in targets)
         if (t.enabled) t.ip,
     };
+    final domainByChannel = <String, List<DomainBlock>>{
+      'DNS': [
+        for (final t in domains)
+          if (t.enabled && t.blockDns) t,
+      ],
+      'HTTP': [
+        for (final t in domains)
+          if (t.enabled && t.blockHttp) t,
+      ],
+      'HTTPS': [
+        for (final t in domains)
+          if (t.enabled && t.blockHttps) t,
+      ],
+    };
 
     final rows = <HitLogEntry>[];
     for (final ev in fresh) {
-      String target;
-      String rule;
-      String note;
-      if (enabledIps.contains(ev.srcIp)) {
-        target = ev.srcIp;
-        rule = '源';
-        note = ipNotes[ev.srcIp] ?? '';
-      } else if (enabledIps.contains(ev.dstIp)) {
-        target = ev.dstIp;
-        rule = '目的';
-        note = ipNotes[ev.dstIp] ?? '';
-      } else {
-        // 域名 string 等：对端多为公网 IP，记目的侧便于查阅
-        target = ev.dstIp.isNotEmpty ? ev.dstIp : ev.srcIp;
-        rule = '';
-        note = '';
-      }
+      final attr = _attributeHitPacket(
+        ev,
+        enabledIps: enabledIps,
+        ipNotes: ipNotes,
+        domainByChannel: domainByChannel,
+        counterHits: counterHits,
+      );
       rows.add(
         HitLogEntry.fromPacket(
           event: ev,
-          target: target,
-          rule: rule,
-          note: note,
+          target: attr.target,
+          rule: attr.rule,
+          note: attr.note,
         ),
       );
     }
@@ -1809,9 +1820,76 @@ printf '%s\n' "$_found"
     hitLogs.recordPackets(rows);
     _emitHitLogs();
     unawaited(hitLogs.save());
-    for (final r in rows) {
-      log('[HIT] ${r.body}');
+    // 聚合后日志可能远少于 rows；只打摘要避免运行日志也被刷爆
+    final n = rows.length;
+    if (n == 1) {
+      log('[HIT] ${rows.first.body}');
+    } else {
+      log('[HIT] 本轮 ${n} 条报文命中（已写入/合并到本地命中日志）');
     }
+  }
+
+  /// 将内核 LOG 归因到封禁目标与规则标签。
+  ({String target, String rule, String note}) _attributeHitPacket(
+    HitPacketEvent ev, {
+    required Set<String> enabledIps,
+    required Map<String, String> ipNotes,
+    required Map<String, List<DomainBlock>> domainByChannel,
+    required List<HitAlert> counterHits,
+  }) {
+    if (enabledIps.contains(ev.srcIp)) {
+      return (target: ev.srcIp, rule: '源', note: ipNotes[ev.srcIp] ?? '');
+    }
+    if (enabledIps.contains(ev.dstIp)) {
+      return (target: ev.dstIp, rule: '目的', note: ipNotes[ev.dstIp] ?? '');
+    }
+
+    final channel = hitChannelFromDpt(ev.dpt);
+    if (channel != null) {
+      final candidates = domainByChannel[channel] ?? const <DomainBlock>[];
+      DomainBlock? picked;
+      if (candidates.length == 1) {
+        picked = candidates.first;
+      } else if (candidates.length > 1) {
+        final rising = [
+          for (final h in counterHits)
+            if (h.rule == channel &&
+                candidates.any(
+                  (d) => DomainStringRules.normalize(d.domain) == h.ip,
+                ))
+              h,
+        ]..sort((a, b) => b.delta.compareTo(a.delta));
+        if (rising.isNotEmpty) {
+          final name = rising.first.ip;
+          for (final d in candidates) {
+            if (DomainStringRules.normalize(d.domain) == name) {
+              picked = d;
+              break;
+            }
+          }
+        }
+      }
+      if (picked != null) {
+        final name = DomainStringRules.normalize(picked.domain);
+        return (
+          target: name.isEmpty ? picked.domain : name,
+          rule: channel,
+          note: picked.note.trim(),
+        );
+      }
+      // 有通道但无法锁定域名：仍写规则标签，目标用对端 IP 便于查阅
+      return (
+        target: ev.dstIp.isNotEmpty ? ev.dstIp : ev.srcIp,
+        rule: channel,
+        note: '',
+      );
+    }
+
+    return (
+      target: ev.dstIp.isNotEmpty ? ev.dstIp : ev.srcIp,
+      rule: '',
+      note: '',
+    );
   }
 
   // ------------------------------------------------------------------ 版本更新

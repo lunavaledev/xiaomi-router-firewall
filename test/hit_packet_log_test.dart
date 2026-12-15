@@ -41,14 +41,26 @@ void main() {
     expect(list.map((e) => e.srcIp).toList(), ['10.0.0.2', '10.0.0.3']);
   });
 
-  test('HitPacketLogDeduper 窗口内不重复', () {
+  test('HitPacketLogDeduper 仍在缓冲区不重复上报', () {
     var now = DateTime(2026, 1, 1, 12, 0, 0);
     final d = HitPacketLogDeduper(window: const Duration(seconds: 3));
     const ev = HitPacketEvent(srcIp: '1.1.1.1', dstIp: '2.2.2.2');
     expect(d.takeNew([ev], now: now), hasLength(1));
     now = now.add(const Duration(seconds: 1));
     expect(d.takeNew([ev], now: now), isEmpty);
-    now = now.add(const Duration(seconds: 3));
+    // 时间过了但同一行仍在 tail 结果里 → 仍不去重放行
+    now = now.add(const Duration(seconds: 30));
+    expect(d.takeNew([ev], now: now), isEmpty);
+    // 滚出缓冲区后可再次视为新事件
+    expect(d.takeNew(const <HitPacketEvent>[], now: now), isEmpty);
+    now = now.add(const Duration(seconds: 1));
     expect(d.takeNew([ev], now: now), hasLength(1));
+  });
+
+  test('hitChannelFromDpt 映射域名通道', () {
+    expect(hitChannelFromDpt('53'), 'DNS');
+    expect(hitChannelFromDpt('80'), 'HTTP');
+    expect(hitChannelFromDpt('443'), 'HTTPS');
+    expect(hitChannelFromDpt('22'), isNull);
   });
 }
