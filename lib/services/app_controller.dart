@@ -15,6 +15,7 @@ import '../services/app_update_service.dart';
 import '../services/conntrack_service.dart';
 import '../services/domain_string_rules.dart';
 import '../services/firewall_service.dart';
+import '../services/hit_log_history.dart';
 import '../services/hit_monitor.dart';
 import '../services/state_store.dart';
 import '../services/system_notifier.dart';
@@ -42,6 +43,9 @@ class AppController extends ChangeNotifier {
 
   /// 运行日志。
   final UiTick logTick = UiTick();
+
+  /// 本地命中日志。
+  final UiTick hitLogTick = UiTick();
 
   /// WAN 口实时速率。
   final UiTick wanTick = UiTick();
@@ -134,9 +138,10 @@ class AppController extends ChangeNotifier {
   int _lightRefreshStreak = 0;
   static const int _fullRefreshEvery = 30;
 
-  /// 命中增量 → 系统通知（同 IP 30s 节流）。
+  /// 命中增量 → 本地日志 + 系统通知（同 IP 30s 节流通知）。
   final HitMonitor _hitMonitor = HitMonitor();
   final SystemNotifier _notifier = SystemNotifier();
+  final HitLogHistory hitLogs = HitLogHistory();
 
   /// WAN 实时速率（字节/秒）；首次采样后才 ready。
   String wanIface = '';
@@ -147,6 +152,11 @@ class AppController extends ChangeNotifier {
   int? _prevWanRx;
   int? _prevWanTx;
   DateTime? _prevWanAt;
+
+  /// 两次公网探测之间的峰值速率，写入历史时代表该时段网速。
+  double? _intervalPeakRx;
+  double? _intervalPeakTx;
+  double _intervalPeakTotal = -1;
 
   /// 近 24h 公网连通采样。
   final WanUptimeHistory wanUptime = WanUptimeHistory();
@@ -171,6 +181,13 @@ class AppController extends ChangeNotifier {
   final List<BlockTarget> _pendingRemoved = [];
   final List<DomainBlock> _pendingRemovedDomains = [];
   String _pendingReason = '列表已更新';
+
+  /// 修改 / 应用等轻量下发：不占 busy、不冻按钮，串行排队避免抢 SSH。
+  Future<void> _bgOpChain = Future<void>.value();
+  int _bgOpDepth = 0;
+
+  /// 后台修改/应用进行中（状态栏可显示，但不禁用列表按钮）。
+  bool get backgroundWorking => _bgOpDepth > 0;
 
   bool get connected => _session?.isConnected ?? false;
 
@@ -200,8 +217,10 @@ class AppController extends ChangeNotifier {
     domains = state.domains;
     await wanUptime.load();
     await wanPublicIpHistory.load();
+    await hitLogs.load();
     publicIp = wanPublicIpHistory.currentIp;
     wanUptimeTick.bump();
+    hitLogTick.bump();
     // 本机列表为空时不预填示例目标：优先等连接成功后从路由器
     // /etc/firewall.user 受管块回填（换机 / 清本地数据场景）。
     // 有保存凭据则启动自动连接；否则仅探测网关
@@ -229,10 +248,16 @@ class AppController extends ChangeNotifier {
     snapshotTick.bump();
     targetsTick.bump();
     logTick.bump();
+    hitLogTick.bump();
     wanTick.bump();
     wanUptimeTick.bump();
     conntrackTick.bump();
     updateTick.bump();
+  }
+
+  void _emitHitLogs() {
+    if (!uiAttentive) return;
+    hitLogTick.bump();
   }
 
   void _emitSession() {
@@ -286,16 +311,20 @@ class AppController extends ChangeNotifier {
       if (profile.autoDetectGateway) {
         await refreshGateway(silent: true);
       }
-      if (profile.password.trim().isEmpty || profile.host.trim().isEmpty) return;
-      log('[NET] 启动自动连接 ${profile.transport.label} ${profile.host}:${profile.port}');
+      if (profile.password.trim().isEmpty || profile.host.trim().isEmpty)
+        return;
+      log(
+        '[NET] 启动自动连接 ${profile.transport.label} ${profile.host}:${profile.port}',
+      );
       await connect();
     } catch (e) {
       log('[NET] 启动自动连接失败：$e');
     }
   }
 
-  Future<void> persist() =>
-      _store.save(AppState(profiles: [profile], targets: targets, domains: domains));
+  Future<void> persist() => _store.save(
+    AppState(profiles: [profile], targets: targets, domains: domains),
+  );
 
   void log(String line) {
     final stamp = DateTime.now().toIso8601String().substring(11, 19);
@@ -337,17 +366,23 @@ class AppController extends ChangeNotifier {
           ? raw.firewallUser
           : (base?.firewallUser ?? ''),
       arpTable: raw.arpTable.isNotEmpty ? raw.arpTable : (base?.arpTable ?? ''),
-      interfaces:
-          raw.interfaces.isNotEmpty ? raw.interfaces : (base?.interfaces ?? ''),
-      uptimeSeconds:
-          raw.uptimeSeconds > 0 ? raw.uptimeSeconds : (base?.uptimeSeconds ?? 0),
+      interfaces: raw.interfaces.isNotEmpty
+          ? raw.interfaces
+          : (base?.interfaces ?? ''),
+      uptimeSeconds: raw.uptimeSeconds > 0
+          ? raw.uptimeSeconds
+          : (base?.uptimeSeconds ?? 0),
       serialNumber: raw.serialNumber.isNotEmpty
           ? raw.serialNumber
           : (base?.serialNumber ?? ''),
       wanIface: raw.wanIface.isNotEmpty ? raw.wanIface : (base?.wanIface ?? ''),
       wanIp: raw.wanIp.isNotEmpty ? raw.wanIp : (base?.wanIp ?? ''),
-      wanRxBytes: raw.wanIface.isNotEmpty ? raw.wanRxBytes : (base?.wanRxBytes ?? 0),
-      wanTxBytes: raw.wanIface.isNotEmpty ? raw.wanTxBytes : (base?.wanTxBytes ?? 0),
+      wanRxBytes: raw.wanIface.isNotEmpty
+          ? raw.wanRxBytes
+          : (base?.wanRxBytes ?? 0),
+      wanTxBytes: raw.wanIface.isNotEmpty
+          ? raw.wanTxBytes
+          : (base?.wanTxBytes ?? 0),
     );
   }
 
@@ -363,6 +398,9 @@ class AppController extends ChangeNotifier {
     _prevWanRx = null;
     _prevWanTx = null;
     _prevWanAt = null;
+    _intervalPeakRx = null;
+    _intervalPeakTx = null;
+    _intervalPeakTotal = -1;
     _emitWan();
   }
 
@@ -401,7 +439,10 @@ class AppController extends ChangeNotifier {
     _prevWanAt = at;
     _maybeRecordPublicIpFromWan(at);
 
-    if (prevRx == null || prevTx == null || prevAt == null || prevIface != iface) {
+    if (prevRx == null ||
+        prevTx == null ||
+        prevAt == null ||
+        prevIface != iface) {
       wanSpeedReady = false;
       wanRxBps = 0;
       wanTxBps = 0;
@@ -426,8 +467,15 @@ class AppController extends ChangeNotifier {
     wanRxBps = drx / dt;
     wanTxBps = dtx / dt;
     wanSpeedReady = true;
+    final total = wanRxBps + wanTxBps;
+    if (total >= _intervalPeakTotal) {
+      _intervalPeakTotal = total;
+      _intervalPeakRx = wanRxBps;
+      _intervalPeakTx = wanTxBps;
+    }
     final metaChanged = prevIface != iface || prevIp != wanIp || !prevReady;
-    final rateChanged = _wanRateBucket(prevRxBps) != _wanRateBucket(wanRxBps) ||
+    final rateChanged =
+        _wanRateBucket(prevRxBps) != _wanRateBucket(wanRxBps) ||
         _wanRateBucket(prevTxBps) != _wanRateBucket(wanTxBps);
     if (metaChanged || rateChanged) _emitWan();
   }
@@ -465,7 +513,10 @@ class AppController extends ChangeNotifier {
   // ------------------------------------------------------------------ 连接
 
   Future<bool> connect() async {
-    setBusy(true, '正在连接 ${profile.transport.label} ${profile.host}:${profile.port} …');
+    setBusy(
+      true,
+      '正在连接 ${profile.transport.label} ${profile.host}:${profile.port} …',
+    );
     lastError = null;
     try {
       _stopMonitors();
@@ -518,6 +569,12 @@ class AppController extends ChangeNotifier {
   Future<void> persistForShutdown() async {
     await wanUptime.flush();
     await wanPublicIpHistory.flush();
+    await hitLogs.flush();
+  }
+
+  Future<void> clearHitLogs() async {
+    await hitLogs.clear();
+    _emitHitLogs();
   }
 
   Future<void> disconnect() async {
@@ -544,10 +601,7 @@ class AppController extends ChangeNotifier {
   /// 终端页：在当前 SSH 连接上打开交互式 shell。
   ///
   /// Telnet 暂不支持；调用方需处理异常。
-  Future<SSHSession> openTerminalShell({
-    int cols = 80,
-    int rows = 24,
-  }) async {
+  Future<SSHSession> openTerminalShell({int cols = 80, int rows = 24}) async {
     if (!await ensureConnected()) {
       throw Exception('未连接到路由器');
     }
@@ -562,7 +616,9 @@ class AppController extends ChangeNotifier {
   ///
   /// 现网规则常比 `/etc/firewall.user` 更全（运行时下发后未完整持久化），
   /// 因此必须同时解析 Snapshot.rules。
-  Future<({int addedIps, int addedDomains})> _mergeListFromRouter(Snapshot snap) async {
+  Future<({int addedIps, int addedDomains})> _mergeListFromRouter(
+    Snapshot snap,
+  ) async {
     final fromFile = FirewallService.parsePersistenceConfig(snap.firewallUser);
     final fromLive = FirewallService.parseLiveRules(snap.rules);
     final remote = FirewallService.mergeParseResults([fromFile, fromLive]);
@@ -637,8 +693,7 @@ class AppController extends ChangeNotifier {
         return;
       }
       final result = await _mergeListFromRouter(snap);
-      statusMessage =
-          '已同步：+IP ${result.addedIps}、+域名 ${result.addedDomains}';
+      statusMessage = '已同步：+IP ${result.addedIps}、+域名 ${result.addedDomains}';
       _emitSession();
     } catch (e) {
       lastError = '$e';
@@ -656,7 +711,11 @@ class AppController extends ChangeNotifier {
     setBusy(true, '正在清空计数…');
     try {
       final r = await _session!.run('iptables -Z && echo ZERO_OK');
-      log(r.combined.contains('ZERO_OK') ? '[OK] 已清空 iptables 计数' : '[WARN] 清空计数未确认成功：${r.combined}');
+      log(
+        r.combined.contains('ZERO_OK')
+            ? '[OK] 已清空 iptables 计数'
+            : '[WARN] 清空计数未确认成功：${r.combined}',
+      );
       // 计数归零：重建基线，避免下一轮误报「新增命中」
       _hitMonitor.reset();
       await refreshSnapshot(silent: true, force: true);
@@ -682,7 +741,9 @@ class AppController extends ChangeNotifier {
     setBusy(true, '正在删除 ${rule.chain} #${rule.lineNumber} …');
     try {
       await _fw!.deleteLiveRule(rule.chain, rule.lineNumber);
-      log('[OK] 已删除 ${rule.chain} #${rule.lineNumber}  ${rule.target} ${rule.source}→${rule.destination}');
+      log(
+        '[OK] 已删除 ${rule.chain} #${rule.lineNumber}  ${rule.target} ${rule.source}→${rule.destination}',
+      );
       await refreshSnapshot(silent: true, force: true);
       return true;
     } catch (e) {
@@ -700,7 +761,9 @@ class AppController extends ChangeNotifier {
     setBusy(true, '正在修改 ${rule.chain} #${rule.lineNumber} …');
     try {
       await _fw!.replaceLiveRule(rule.chain, rule.lineNumber, args);
-      log('[OK] 已修改 ${rule.chain} #${rule.lineNumber}\n  iptables -R ${rule.chain} ${rule.lineNumber} $args');
+      log(
+        '[OK] 已修改 ${rule.chain} #${rule.lineNumber}\n  iptables -R ${rule.chain} ${rule.lineNumber} $args',
+      );
       await refreshSnapshot(silent: true, force: true);
       return true;
     } catch (e) {
@@ -713,7 +776,11 @@ class AppController extends ChangeNotifier {
   }
 
   /// 在指定链新增一条运行时规则。[append]=false 插到链首，true 追加到链尾。
-  Future<bool> insertLiveRule(String chain, String args, {bool append = false}) async {
+  Future<bool> insertLiveRule(
+    String chain,
+    String args, {
+    bool append = false,
+  }) async {
     if (!await ensureConnected()) return false;
     setBusy(true, append ? '正在追加到 $chain …' : '正在插入 $chain 链首 …');
     try {
@@ -747,7 +814,9 @@ class AppController extends ChangeNotifier {
       }
       for (final d in removedDomains) {
         final name = DomainStringRules.normalize(d.domain);
-        if (!_pendingRemovedDomains.any((e) => DomainStringRules.normalize(e.domain) == name)) {
+        if (!_pendingRemovedDomains.any(
+          (e) => DomainStringRules.normalize(e.domain) == name,
+        )) {
           _pendingRemovedDomains.add(d);
         }
       }
@@ -785,12 +854,13 @@ class AppController extends ChangeNotifier {
     required List<BlockTarget> removed,
     List<DomainBlock> removedDomains = const [],
     required String reason,
+    bool freezeUi = true,
   }) async {
     if (!await ensureConnected()) {
       log('[AUTO] 未连接，仅保存本地；连接后请手动应用或再次修改');
       return;
     }
-    setBusy(true, '正在自动应用：$reason');
+    if (freezeUi) setBusy(true, '正在自动应用：$reason');
     try {
       OperationReport? report;
       if (removed.isNotEmpty || removedDomains.isNotEmpty) {
@@ -803,7 +873,9 @@ class AppController extends ChangeNotifier {
       }
       final enabled = targets.where((e) => e.enabled).toList();
       final enabledDomains = domains.where((e) => e.enabled).toList();
-      if (enabled.isNotEmpty || enabledDomains.isNotEmpty || (removed.isEmpty && removedDomains.isEmpty)) {
+      if (enabled.isNotEmpty ||
+          enabledDomains.isNotEmpty ||
+          (removed.isEmpty && removedDomains.isEmpty)) {
         // 把刚删除的目标继续传给 applyAll，防止 firewall reload 把残留行加回
         report = await _fw!.applyAll(
           targets,
@@ -827,8 +899,38 @@ class AppController extends ChangeNotifier {
       lastError = '$e';
       log('[AUTO][ERR] $e');
     } finally {
-      setBusy(false);
+      if (freezeUi) setBusy(false);
     }
+  }
+
+  /// 修改/应用后台串行执行：更新状态栏文案，但不置 busy、不冻按钮。
+  Future<void> _enqueueBackground(String msg, Future<void> Function() work) {
+    final done = Completer<void>();
+    _bgOpChain = _bgOpChain.catchError((_) {}).then((_) async {
+      _bgOpDepth++;
+      statusMessage = msg;
+      lastError = null;
+      _emitSession();
+      try {
+        for (var i = 0; i < 80 && (busy || _refreshInFlight); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        if (!connected || _fw == null) {
+          log('[AUTO] 未连接，后台任务跳过：$msg');
+          return;
+        }
+        await work();
+      } catch (e) {
+        lastError = '$e';
+        log('[ERR] $e');
+      } finally {
+        _bgOpDepth--;
+        if (_bgOpDepth == 0 && !busy) statusMessage = null;
+        _emitSession();
+        if (!done.isCompleted) done.complete();
+      }
+    });
+    return done.future;
   }
 
   void _startMonitors() {
@@ -851,7 +953,11 @@ class AppController extends ChangeNotifier {
 
   /// 探测路由器能否访问公网（ping 阿里 DNS，约每 5 秒），写入 24h 历史。
   Future<void> _probePublicOnline() async {
-    if (_wanProbeInFlight || !connected || _fw == null || busy || _reconnectInFlight) {
+    if (_wanProbeInFlight ||
+        !connected ||
+        _fw == null ||
+        busy ||
+        _reconnectInFlight) {
       return;
     }
     _wanProbeInFlight = true;
@@ -873,7 +979,12 @@ class AppController extends ChangeNotifier {
   void _onPublicProbeResult(bool online) {
     final changed = lastPublicOnline != online;
     lastPublicOnline = online;
-    wanUptime.record(DateTime.now(), online: online);
+    final rx = _intervalPeakRx ?? (wanSpeedReady ? wanRxBps : null);
+    final tx = _intervalPeakTx ?? (wanSpeedReady ? wanTxBps : null);
+    wanUptime.record(DateTime.now(), online: online, rxBps: rx, txBps: tx);
+    _intervalPeakRx = null;
+    _intervalPeakTx = null;
+    _intervalPeakTotal = -1;
     // 平时节流落盘；关闭/退出走 flush。
     unawaited(wanUptime.save());
 
@@ -883,7 +994,8 @@ class AppController extends ChangeNotifier {
 
     if (!uiAttentive) return;
     final now = DateTime.now();
-    final dueUi = _lastWanUptimeUiAt == null ||
+    final dueUi =
+        _lastWanUptimeUiAt == null ||
         now.difference(_lastWanUptimeUiAt!) >= _wanUptimeUiEvery;
     if (changed || dueUi) {
       _lastWanUptimeUiAt = now;
@@ -958,14 +1070,19 @@ printf '%s\n' "$_found"
   static String _snapshotFingerprint(Snapshot s) {
     final b = StringBuffer('${s.rules.length}|${s.chains.join(',')}');
     for (final r in s.rules) {
-      b.write('|${r.chain}:${r.lineNumber}:${r.target}:${r.source}:${r.destination}:${r.packets}:${r.bytes}');
+      b.write(
+        '|${r.chain}:${r.lineNumber}:${r.target}:${r.source}:${r.destination}:${r.packets}:${r.bytes}',
+      );
     }
-    b.write('#${s.firewallUser.hashCode}#${s.arpTable.hashCode}#${s.interfaces.hashCode}#${s.kernel.hashCode}#${s.model.hashCode}');
+    b.write(
+      '#${s.firewallUser.hashCode}#${s.arpTable.hashCode}#${s.interfaces.hashCode}#${s.kernel.hashCode}#${s.model.hashCode}',
+    );
     return b.toString();
   }
 
-  Future<void> _softReconnect() async {
-    if (_reconnectInFlight || busy || syncing || _refreshInFlight) return;
+  Future<void> _softReconnect({bool force = false}) async {
+    if (_reconnectInFlight) return;
+    if (!force && (busy || syncing || _refreshInFlight)) return;
     _reconnectInFlight = true;
     try {
       log('[HEALTH] 正在静默重连…');
@@ -1031,7 +1148,9 @@ printf '%s\n' "$_found"
         max: snap.max,
       );
       if (!silent) {
-        log('[OK] 连接跟踪已更新（${snap.count}/${snap.max}，解析 ${snap.entries.length} 条）。');
+        log(
+          '[OK] 连接跟踪已更新（${snap.count}/${snap.max}，解析 ${snap.entries.length} 条）。',
+        );
       }
     } catch (e) {
       lastConntrackError = '$e';
@@ -1057,8 +1176,9 @@ printf '%s\n' "$_found"
   /// 不会冻结界面按钮。
   Future<void> refreshSnapshot({bool silent = false, bool force = true}) async {
     if (_refreshInFlight) return;
-    // 业务操作 / 重连中跳过自动刷新，避免与命令队列抢占
-    if (silent && !force && (busy || _reconnectInFlight)) return;
+    // 业务操作 / 后台修改应用 / 重连中跳过自动刷新，避免与命令队列抢占
+    if (silent && !force && (busy || backgroundWorking || _reconnectInFlight))
+      return;
     if (!connected) {
       if (!silent) {
         if (!await ensureConnected()) return;
@@ -1074,7 +1194,10 @@ printf '%s\n' "$_found"
     var needReconnect = false;
     try {
       // 自动刷新默认走轻量快照；每 N 次夹一次全量，避免型号/ARP 长期过期
-      final useLight = silent && !force && snapshot != null &&
+      final useLight =
+          silent &&
+          !force &&
+          snapshot != null &&
           _lightRefreshStreak < _fullRefreshEvery;
       // UI 仍 silent（不 busy / 不写 [OK]），但动态日志页要求输出命令与结果。
       final s = await _fw!.snapshot(
@@ -1152,27 +1275,24 @@ printf '%s\n' "$_found"
 
   Future<void> applyTarget(BlockTarget t) async {
     if (!await ensureConnected()) return;
-    setBusy(true, '正在封禁 ${t.ip} …');
-    try {
-      // 解封后 enabled=false，点「应用封禁」应重新启用该目标。
-      if (!t.enabled) {
-        t.enabled = true;
-        await persist();
-      }
-      // 单条应用仍走全量幂等写入，保证 /etc/firewall.user 与列表一致。
-      final report = await _fw!.applyAll(targets, domains: domains);
-      lastReport = report;
-      snapshot = report.snapshot ?? snapshot;
-      if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
-      log(report.toPlainText());
-      _emitSnapshot();
+    // 解封后 enabled=false，点「应用封禁」应重新启用该目标。
+    if (!t.enabled) {
+      t.enabled = true;
+      await persist();
       _emitTargets();
-    } catch (e) {
-      lastError = '$e';
-      log('[ERR] $e');
-    } finally {
-      setBusy(false);
     }
+    unawaited(
+      _enqueueBackground('正在封禁 ${t.ip} …', () async {
+        // 单条应用仍走全量幂等写入，保证 /etc/firewall.user 与列表一致。
+        final report = await _fw!.applyAll(targets, domains: domains);
+        lastReport = report;
+        snapshot = report.snapshot ?? snapshot;
+        if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
+        log(report.toPlainText());
+        _emitSnapshot();
+        _emitTargets();
+      }),
+    );
   }
 
   Future<void> unblockTarget(BlockTarget t) async {
@@ -1203,33 +1323,40 @@ printf '%s\n' "$_found"
 
   Future<void> applyDomain(DomainBlock t) async {
     if (!await ensureConnected()) return;
-    setBusy(true, '正在封禁域名 ${t.domain} …');
-    try {
-      if (!t.enabled) {
-        t.enabled = true;
-        await persist();
-      }
-      final report = await _fw!.applyAll(targets, domains: domains);
-      lastReport = report;
-      snapshot = report.snapshot ?? snapshot;
-      if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
-      log(report.toPlainText());
-      _emitSnapshot();
+    if (!t.enabled) {
+      t.enabled = true;
+      await persist();
       _emitTargets();
-    } catch (e) {
-      lastError = '$e';
-      log('[ERR] $e');
-    } finally {
-      setBusy(false);
     }
+    unawaited(
+      _enqueueBackground('正在封禁域名 ${t.domain} …', () async {
+        final report = await _fw!.reapplyDomain(
+          t,
+          t,
+          targets: targets,
+          domains: domains,
+        );
+        lastReport = report;
+        snapshot = report.snapshot ?? snapshot;
+        if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
+        log(report.toPlainText());
+        _emitSnapshot();
+        _emitTargets();
+      }),
+    );
   }
 
   Future<void> unblockDomain(DomainBlock t) async {
     if (!await ensureConnected()) return;
     setBusy(true, '正在解封域名 ${t.domain} …');
     try {
-      final remainingDomains =
-          domains.where((e) => DomainStringRules.normalize(e.domain) != DomainStringRules.normalize(t.domain)).toList();
+      final remainingDomains = domains
+          .where(
+            (e) =>
+                DomainStringRules.normalize(e.domain) !=
+                DomainStringRules.normalize(t.domain),
+          )
+          .toList();
       final report = await _fw!.removeAll(
         const [],
         remaining: targets,
@@ -1272,17 +1399,22 @@ printf '%s\n' "$_found"
   ({int liveGaps, int persistGaps}) countHealGaps(Snapshot snap) {
     final enabledIps = targets.where((t) => t.enabled);
     final enabledDomains = domains.where((t) => t.enabled);
-    final liveGaps = enabledIps.where((t) => !snap.forwardBlocked(t.ip)).length +
-        enabledDomains.where((t) => !DomainStringRules.fullyLive(snap, t)).length;
-    final persistGaps = enabledIps.where((t) => !snap.persisted(t.ip)).length +
-        enabledDomains.where((t) => !DomainStringRules.fullyPersisted(snap, t)).length;
+    final liveGaps =
+        enabledIps.where((t) => !snap.forwardBlocked(t.ip)).length +
+        enabledDomains
+            .where((t) => !DomainStringRules.fullyLive(snap, t))
+            .length;
+    final persistGaps =
+        enabledIps.where((t) => !snap.persisted(t.ip)).length +
+        enabledDomains
+            .where((t) => !DomainStringRules.fullyPersisted(snap, t))
+            .length;
     return (liveGaps: liveGaps, persistGaps: persistGaps);
   }
 
   /// 一键愈合：补齐现网 DROP 与 `/etc/firewall.user` 持久化。
   ///
-  /// - 仅持久化缺失 → 只写 firewall.user（避免重复插入现网规则）
-  /// - 存在生效缺失 → `applyAll` 同时下发现网并写持久化
+  /// 只补缺失项并写文件，**不**走 `applyAll` / `firewall reload`，避免管理会话断线。
   Future<void> healAll() async {
     if (!await ensureConnected()) return;
     setBusy(true, '正在一键愈合…');
@@ -1291,7 +1423,7 @@ printf '%s\n' "$_found"
         await Future<void>.delayed(const Duration(milliseconds: 40));
       }
       await refreshSnapshot(silent: true, force: true);
-      final snap = snapshot;
+      var snap = snapshot;
       if (snap == null) {
         log('[ERR] 无法读取路由器快照，愈合中止');
         return;
@@ -1305,13 +1437,29 @@ printf '%s\n' "$_found"
         return;
       }
 
-      late final OperationReport report;
-      if (gaps.liveGaps > 0) {
-        report = await _fw!.applyAll(targets, domains: domains);
-      } else {
-        report = await _fw!.syncPersistence(targets, domains: domains);
+      Future<OperationReport> runHeal() async {
+        if (gaps.liveGaps == 0) {
+          return _fw!.syncPersistence(targets, domains: domains);
+        }
+        return _fw!.healGaps(targets, domains: domains, snap: snap!);
+      }
+
+      OperationReport report;
+      try {
+        report = await runHeal();
+      } catch (e) {
+        // 写文件若仍抖动，重连再试一次
+        log('[HEAL] 首次失败，尝试重连后重试：$e');
+        await _softReconnect(force: true);
+        if (!await ensureConnected()) rethrow;
+        await refreshSnapshot(silent: true, force: true);
+        snap = snapshot;
+        if (snap == null) rethrow;
+        report = await runHeal();
       }
       lastReport = report;
+      snapshot = report.snapshot ?? snapshot;
+      if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
       log(
         '[HEAL] 生效缺失 ${gaps.liveGaps}、持久化缺失 ${gaps.persistGaps}\n'
         '${report.toPlainText()}',
@@ -1319,8 +1467,7 @@ printf '%s\n' "$_found"
 
       await refreshSnapshot(silent: true, force: true);
       final after = snapshot == null ? gaps : countHealGaps(snapshot!);
-      statusMessage =
-          '愈合完成：仍缺生效 ${after.liveGaps}、持久化 ${after.persistGaps}';
+      statusMessage = '愈合完成：仍缺生效 ${after.liveGaps}、持久化 ${after.persistGaps}';
       if (after.liveGaps == 0 && after.persistGaps == 0) {
         statusMessage = '愈合完成：生效与持久化已对齐';
       }
@@ -1330,6 +1477,7 @@ printf '%s\n' "$_found"
     } catch (e) {
       lastError = '$e';
       log('[ERR] 一键愈合失败：$e');
+      unawaited(_softReconnect(force: true));
     } finally {
       setBusy(false);
     }
@@ -1376,14 +1524,16 @@ printf '%s\n' "$_found"
       final ip = t.ip.trim();
       if (ip.isEmpty || seen.contains(ip)) continue;
       seen.add(ip);
-      targets.add(BlockTarget(
-        ip: ip,
-        note: t.note,
-        mac: t.mac,
-        blockInput: false,
-        enabled: t.enabled,
-        createdAt: t.createdAt,
-      ));
+      targets.add(
+        BlockTarget(
+          ip: ip,
+          note: t.note,
+          mac: t.mac,
+          blockInput: false,
+          enabled: t.enabled,
+          createdAt: t.createdAt,
+        ),
+      );
       added++;
     }
     if (added == 0) {
@@ -1407,9 +1557,22 @@ printf '%s\n' "$_found"
     if (old.ip != next.ip) removed.add(old);
     // 从启用改为禁用：也要卸下
     if (old.enabled && !next.enabled && old.ip == next.ip) removed.add(old);
-    await _syncAfterListChange(
-      removed: removed,
-      reason: old.ip == next.ip ? '更新 ${next.ip}' : '更新 ${old.ip} → ${next.ip}',
+    final reason = old.ip == next.ip
+        ? '更新 ${next.ip}'
+        : '更新 ${old.ip} → ${next.ip}';
+    // 本地已保存；路由器下发后台进行，不锁 UI
+    unawaited(
+      _enqueueBackground('正在自动应用：$reason', () async {
+        if (!await ensureConnected()) {
+          log('[AUTO] 未连接，仅保存本地；连接后请手动应用或再次修改');
+          return;
+        }
+        await _runPendingOrImmediate(
+          removed: removed,
+          reason: reason,
+          freezeUi: false,
+        );
+      }),
     );
   }
 
@@ -1440,10 +1603,13 @@ printf '%s\n' "$_found"
 
   Future<int> addDomainsBatch(List<DomainBlock> items) async {
     var added = 0;
-    final seen = <String>{for (final e in domains) DomainStringRules.normalize(e.domain)};
+    final seen = <String>{
+      for (final e in domains) DomainStringRules.normalize(e.domain),
+    };
     for (final t in items) {
       final name = DomainStringRules.normalize(t.domain);
-      if (!DomainStringRules.isValidDomain(name) || seen.contains(name)) continue;
+      if (!DomainStringRules.isValidDomain(name) || seen.contains(name))
+        continue;
       seen.add(name);
       domains.add(t.copyWith(domain: name));
       added++;
@@ -1472,16 +1638,30 @@ printf '%s\n' "$_found"
     domains[i] = updated;
     await persist();
     _emitTargets();
-    final removed = <DomainBlock>[];
-    if (DomainStringRules.normalize(old.domain) != normalized) removed.add(old);
-    if (old.enabled && !updated.enabled && DomainStringRules.normalize(old.domain) == normalized) {
-      removed.add(old);
+
+    // 本地已保存；改匹配方式/通道只动这一条，后台下发，不锁 UI
+    if (!connected) {
+      log('[AUTO] 未连接，域名已保存本地；连接后请手动应用');
+      return;
     }
-    await _syncAfterListChange(
-      removedDomains: removed,
-      reason: DomainStringRules.normalize(old.domain) == normalized
-          ? '更新域名 $normalized'
-          : '更新域名 ${old.domain} → $normalized',
+    unawaited(
+      _enqueueBackground('正在更新域名 $normalized…', () async {
+        if (!await ensureConnected()) {
+          log('[AUTO] 未连接，域名已保存本地；连接后请手动应用');
+          return;
+        }
+        final report = await _fw!.reapplyDomain(
+          old,
+          updated,
+          targets: targets,
+          domains: domains,
+        );
+        lastReport = report;
+        snapshot = report.snapshot ?? snapshot;
+        if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
+        log('[AUTO] 更新域名 $normalized\n${report.toPlainText()}');
+        _emitSnapshot();
+      }),
     );
   }
 
@@ -1522,22 +1702,48 @@ printf '%s\n' "$_found"
     return map;
   }
 
+  Map<String, String> _enabledRuleMap(Snapshot snap) {
+    final map = <String, String>{};
+    for (final t in targets) {
+      if (!t.enabled) continue;
+      final s = snap.hitRuleSummary(t.ip);
+      if (s.isNotEmpty) map[t.ip] = s;
+    }
+    for (final t in domains) {
+      if (!t.enabled) continue;
+      final name = DomainStringRules.normalize(t.domain);
+      final s = DomainStringRules.hitRuleSummary(snap, t);
+      if (s.isNotEmpty) map[name] = s;
+    }
+    return map;
+  }
+
   /// 连接成功后只建基线，不因历史命中弹通知。
   void _primeHitBaseline(Snapshot snap) {
     _hitMonitor.reset();
-    _hitMonitor.observe(_enabledHitMap(snap), notes: _enabledNoteMap());
+    _hitMonitor.observe(
+      _enabledHitMap(snap),
+      notes: _enabledNoteMap(),
+      rules: _enabledRuleMap(snap),
+    );
   }
 
   Future<void> _emitHitNotifications(Snapshot snap) async {
-    final alerts = _hitMonitor.observe(
+    final result = _hitMonitor.observe(
       _enabledHitMap(snap),
       notes: _enabledNoteMap(),
+      rules: _enabledRuleMap(snap),
     );
-    if (alerts.isEmpty) return;
-    for (final a in alerts) {
+    if (result.hits.isNotEmpty) {
+      hitLogs.recordAll(result.hits);
+      _emitHitLogs();
+      unawaited(hitLogs.save());
+    }
+    if (result.alerts.isEmpty) return;
+    for (final a in result.alerts) {
       log('[HIT] ${a.body}');
     }
-    await _notifier.showHitAlerts(alerts);
+    await _notifier.showHitAlerts(result.alerts);
   }
 
   // ------------------------------------------------------------------ 版本更新
@@ -1614,7 +1820,6 @@ printf '%s\n' "$_found"
 
   // ------------------------------------------------------------------ 辅助
 
-
   void setBusy(bool v, [String? msg]) {
     final wasBusy = busy;
     busy = v;
@@ -1645,7 +1850,8 @@ printf '%s\n' "$_found"
     if (transport != null) {
       // 切换协议时给出合理的默认端口
       if (transport == Transport.ssh && profile.port == 23) profile.port = 22;
-      if (transport == Transport.telnet && profile.port == 22) profile.port = 23;
+      if (transport == Transport.telnet && profile.port == 22)
+        profile.port = 23;
     }
     unawaited(persist());
     _emitSession();
@@ -1661,6 +1867,7 @@ printf '%s\n' "$_found"
     snapshotTick.dispose();
     targetsTick.dispose();
     logTick.dispose();
+    hitLogTick.dispose();
     wanTick.dispose();
     wanUptimeTick.dispose();
     conntrackTick.dispose();

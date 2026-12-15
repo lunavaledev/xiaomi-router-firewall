@@ -1,6 +1,7 @@
 /// 封禁列表页。
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -381,10 +382,9 @@ class _BlockListsPaneState extends State<_BlockListsPane> with SingleTickerProvi
       textStyle: const TextStyle(fontSize: 12),
     );
 
-    // 标题独占一行；Tab / 搜索 / 操作拆到下方两行，避免塞进 SectionCard.actions 挤变形。
     return SectionCard(
       expand: true,
-      title: onIp ? 'IP 封禁列表' : '域名拦截',
+      title: '封禁列表',
       padding: AppTokens.sectionPadding,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -711,21 +711,19 @@ class _TargetTable extends StatelessWidget {
                   IconButton(
                     style: compactIconButtonStyle,
                     tooltip: '编辑',
-                    onPressed: c.busy
-                        ? null
-                        : () async {
-                            final r = await showDialog<BlockTarget>(
-                              context: context,
-                              builder: (_) => _TargetEditor(existing: t),
-                            );
-                            if (r != null) await c.updateTarget(t, r);
-                          },
+                    onPressed: () async {
+                      final r = await showDialog<BlockTarget>(
+                        context: context,
+                        builder: (_) => _TargetEditor(existing: t),
+                      );
+                      if (r != null) unawaited(c.updateTarget(t, r));
+                    },
                     icon: const Icon(Icons.edit_outlined, size: 16),
                   ),
                   IconButton(
                     style: compactIconButtonStyle,
                     tooltip: '应用封禁',
-                    onPressed: c.busy ? null : () => c.applyTarget(t),
+                    onPressed: !c.connected ? null : () => unawaited(c.applyTarget(t)),
                     icon: const Icon(Icons.shield_outlined, size: 16),
                   ),
                   IconButton(
@@ -1069,7 +1067,7 @@ class _DomainTable extends StatelessWidget {
 
     return StretchWidth(
       builder: (context, avail) {
-        final noteWidth = flexColumnWidth(avail, reserved: 780, min: 100, max: 800);
+        final noteWidth = flexColumnWidth(avail, reserved: 860, min: 100, max: 800);
         return DataTable(
           headingRowHeight: 28,
           dataRowMinHeight: 28,
@@ -1081,6 +1079,7 @@ class _DomainTable extends StatelessWidget {
             DataColumn(label: Text('备注')),
             DataColumn(label: Text('添加时间')),
             DataColumn(label: Text('通道')),
+            DataColumn(label: Text('匹配')),
             DataColumn(label: Text('运行时')),
             DataColumn(label: Text('持久化')),
             DataColumn(label: Text('命中')),
@@ -1114,6 +1113,16 @@ class _DomainTable extends StatelessWidget {
                     style: TextStyle(fontSize: 12, color: muted, fontFamily: 'Menlo'),
                   )),
                   DataCell(_channelChips(context, t)),
+                  DataCell(Text(
+                    t.matchMode.label,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: t.matchMode == DomainMatchMode.exact
+                          ? SemanticColors.info(context)
+                          : muted,
+                    ),
+                  )),
                   DataCell(_domainMark(
                     snap == null ? null : DomainStringRules.fullyLive(snap, t),
                     context,
@@ -1129,21 +1138,19 @@ class _DomainTable extends StatelessWidget {
                     IconButton(
                       style: compactIconButtonStyle,
                       tooltip: '编辑',
-                      onPressed: c.busy
-                          ? null
-                          : () async {
-                              final r = await showDialog<DomainBlock>(
-                                context: context,
-                                builder: (_) => _DomainEditor(existing: t),
-                              );
-                              if (r != null) await c.updateDomain(t, r);
-                            },
+                      onPressed: () async {
+                        final r = await showDialog<DomainBlock>(
+                          context: context,
+                          builder: (_) => _DomainEditor(existing: t),
+                        );
+                        if (r != null) unawaited(c.updateDomain(t, r));
+                      },
                       icon: const Icon(Icons.edit_outlined, size: 16),
                     ),
                     IconButton(
                       style: compactIconButtonStyle,
                       tooltip: '应用拦截',
-                      onPressed: c.busy ? null : () => c.applyDomain(t),
+                      onPressed: !c.connected ? null : () => unawaited(c.applyDomain(t)),
                       icon: const Icon(Icons.shield_outlined, size: 16),
                     ),
                     IconButton(
@@ -1232,6 +1239,7 @@ class _AddDomainsDialogState extends State<_AddDomainsDialog> {
   bool _dns = true;
   bool _http = true;
   bool _https = true;
+  DomainMatchMode _matchMode = DomainMatchMode.loose;
   String? _preview;
   String? _hint;
   bool _hintIsWarn = false;
@@ -1284,6 +1292,7 @@ class _AddDomainsDialogState extends State<_AddDomainsDialog> {
         blockDns: _dns,
         blockHttp: _http,
         blockHttps: _https,
+        matchMode: _matchMode,
       ));
     }
     return _AddDomainsResult(
@@ -1397,6 +1406,33 @@ class _AddDomainsDialogState extends State<_AddDomainsDialog> {
                 ),
               ],
             ),
+            const SizedBox(height: 8),
+            Text('匹配方式', style: TextStyle(fontSize: 12, color: muted)),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 4,
+              children: [
+                FilterChip(
+                  label: const Text('含子域'),
+                  selected: _matchMode == DomainMatchMode.loose,
+                  onSelected: (_) => setState(() => _matchMode = DomainMatchMode.loose),
+                ),
+                FilterChip(
+                  label: const Text('精准'),
+                  selected: _matchMode == DomainMatchMode.exact,
+                  onSelected: (_) => setState(() => _matchMode = DomainMatchMode.exact),
+                ),
+              ],
+            ),
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                _matchMode == DomainMatchMode.exact
+                    ? '精准：只拦该完整域名，不覆盖子域'
+                    : '含子域：父域会一并拦截其子域（默认）',
+                style: TextStyle(fontSize: 12, color: muted),
+              ),
+            ),
             if (!_dns && !_http && !_https)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
@@ -1452,6 +1488,7 @@ class _DomainEditorState extends State<_DomainEditor> {
   late bool _dns;
   late bool _http;
   late bool _https;
+  late DomainMatchMode _matchMode;
 
   @override
   void initState() {
@@ -1461,6 +1498,7 @@ class _DomainEditorState extends State<_DomainEditor> {
     _dns = widget.existing.blockDns;
     _http = widget.existing.blockHttp;
     _https = widget.existing.blockHttps;
+    _matchMode = widget.existing.matchMode;
   }
 
   @override
@@ -1514,6 +1552,27 @@ class _DomainEditorState extends State<_DomainEditor> {
                 ),
               ],
             ),
+            const SizedBox(height: 10),
+            Text(
+              '匹配方式',
+              style: TextStyle(fontSize: 12, color: SemanticColors.muted(context)),
+            ),
+            const SizedBox(height: 4),
+            Wrap(
+              spacing: 4,
+              children: [
+                FilterChip(
+                  label: const Text('含子域'),
+                  selected: _matchMode == DomainMatchMode.loose,
+                  onSelected: (_) => setState(() => _matchMode = DomainMatchMode.loose),
+                ),
+                FilterChip(
+                  label: const Text('精准'),
+                  selected: _matchMode == DomainMatchMode.exact,
+                  onSelected: (_) => setState(() => _matchMode = DomainMatchMode.exact),
+                ),
+              ],
+            ),
           ],
         ),
       ),
@@ -1543,6 +1602,7 @@ class _DomainEditorState extends State<_DomainEditor> {
                 blockDns: _dns,
                 blockHttp: _http,
                 blockHttps: _https,
+                matchMode: _matchMode,
                 createdAt: widget.existing.createdAt,
               ),
             );

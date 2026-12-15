@@ -48,6 +48,77 @@ void main() {
       expect(h.isDirty, isTrue);
     });
 
+    test('record 保留当时上下行速率', () {
+      final h = WanUptimeHistory();
+      final at = DateTime(2026, 12, 1, 12, 0, 0);
+      h.record(at, online: true, rxBps: 2500, txBps: 400);
+      h.record(at.add(const Duration(seconds: 5)), online: false);
+
+      expect(h.samples, hasLength(2));
+      expect(h.samples[0].rxBps, 2500);
+      expect(h.samples[0].txBps, 400);
+      expect(h.samples[0].hasSpeed, isTrue);
+      expect(h.samples[0].totalBps, 2900);
+      expect(h.samples[1].hasSpeed, isFalse);
+      expect(
+        h.recentSamples(now: at.add(const Duration(seconds: 10))),
+        hasLength(2),
+      );
+    });
+
+    test('window 只返回时间窗内采样', () {
+      final h = WanUptimeHistory();
+      final now = DateTime(2026, 12, 1, 12, 0, 0);
+      h.record(now.subtract(const Duration(hours: 3)), online: true, rxBps: 1);
+      h.record(
+        now.subtract(const Duration(minutes: 20)),
+        online: false,
+        rxBps: 2,
+      );
+      h.record(
+        now.subtract(const Duration(minutes: 5)),
+        online: true,
+        rxBps: 3,
+      );
+
+      final recent = h.recentSamples(
+        now: now,
+        window: const Duration(hours: 1),
+      );
+      expect(recent, hasLength(2));
+      expect(recent.map((s) => s.rxBps).toList(), [2, 3]);
+
+      final s = h.summary(now: now, window: const Duration(hours: 1));
+      expect(s.sampledCount, 2);
+      expect(s.onlineSamples, 1);
+      // 有数据约 2×30s，相对 1 小时窗口远不到 100%。
+      expect(s.coverageRatio, lessThan(0.05));
+      expect(s.ratio, lessThan(s.coverageRatio + 0.001));
+    });
+
+    test('有时间窗时未记录压低在线率', () {
+      final h = WanUptimeHistory();
+      final now = DateTime(2026, 12, 1, 12, 0, 0);
+      // 仅最后 10 分钟有连续在线采样。
+      for (var i = 0; i < 20; i++) {
+        h.record(
+          now.subtract(Duration(minutes: 10, seconds: -i * 30)),
+          online: true,
+        );
+      }
+      final s = h.summary(now: now, window: const Duration(hours: 1));
+      expect(s.coverageRatio, lessThan(0.25));
+      expect(s.ratio, closeTo(s.coverageRatio, 0.02));
+      expect(s.ratio, lessThan(1.0));
+    });
+
+    test('非法速率不写入采样', () {
+      final h = WanUptimeHistory();
+      final at = DateTime(2026, 12, 1, 12, 0, 0);
+      h.record(at, online: true, rxBps: -1, txBps: double.nan);
+      expect(h.samples.single.hasSpeed, isFalse);
+    });
+
     test('outages 合并连续无网采样', () {
       final h = WanUptimeHistory();
       final at = DateTime(2026, 12, 1, 12, 0, 0);

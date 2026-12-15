@@ -659,7 +659,7 @@ class FirewallService {
       }
     }
 
-    void touchDomain(String domain, {String? note}) {
+    void touchDomain(String domain, {String? note, DomainMatchMode? matchMode}) {
       final key = DomainStringRules.normalize(domain);
       if (key.isEmpty || !DomainStringRules.isValidDomain(key)) return;
       final draft = domainMap.putIfAbsent(key, () {
@@ -669,10 +669,14 @@ class FirewallService {
       if (note != null && note.trim().isNotEmpty && draft.note.isEmpty) {
         draft.note = note.trim();
       }
+      if (matchMode != null) draft.matchMode = matchMode;
     }
 
     final ipHeaderRe = RegExp(r'^#\s*---\s*(\d{1,3}(?:\.\d{1,3}){3})\b(?:\s+#\s*(.*))?$');
-    final domainHeaderRe = RegExp(r'^#\s*---\s*domain\s+(\S+)(?:\s+#\s*(.*))?$', caseSensitive: false);
+    final domainHeaderRe = RegExp(
+      r'^#\s*---\s*domain\s+(\S+)(?:\s+(exact|loose))?(?:\s+#\s*(.*))?$',
+      caseSensitive: false,
+    );
     final iptablesIpRe = RegExp(
       r'^\s*iptables\b.*\s-(s|d)\s+(\d{1,3}(?:\.\d{1,3}){3})(?:/\d+)?\b',
       caseSensitive: false,
@@ -695,7 +699,11 @@ class FirewallService {
         currentIp = null;
         final domain = DomainStringRules.normalize(domainHeader.group(1)!);
         currentDomain = domain;
-        touchDomain(domain, note: domainHeader.group(2));
+        touchDomain(
+          domain,
+          note: domainHeader.group(3),
+          matchMode: DomainMatchModeLabel.fromKey(domainHeader.group(2)),
+        );
         continue;
       }
 
@@ -740,33 +748,61 @@ class FirewallService {
         continue;
       }
 
-      // 域名通道：优先挂在当前 domain 段；否则尝试从匹配串反推域名。
-      if (dnsHexRe.hasMatch(trimmed)) {
-        final domain = currentDomain ?? _domainFromDnsHex(dnsHexRe.firstMatch(trimmed)!.group(1)!);
+      // 域名通道：按端口区分，避免精准 HTTP/HTTPS 的 hex 被当成 DNS。
+      final isDnsPort = RegExp(r'--dport\s+53\b').hasMatch(trimmed);
+      final isHttpPort = RegExp(r'--dport\s+80\b').hasMatch(trimmed);
+      final isHttpsPort = RegExp(r'--dport\s+443\b').hasMatch(trimmed);
+
+      if (isDnsPort && dnsHexRe.hasMatch(trimmed)) {
+        final hex = dnsHexRe.firstMatch(trimmed)!.group(1)!;
+        final domain = currentDomain ?? _domainFromDnsHex(hex);
         if (domain != null) {
-          touchDomain(domain);
-          domainMap[DomainStringRules.normalize(domain)]!.blockDns = true;
-          currentDomain = DomainStringRules.normalize(domain);
+          final key = DomainStringRules.normalize(domain);
+          final bare = hex.replaceAll('|', '');
+          final exactDns = trimmed.contains('--from') || bare.endsWith('00');
+          touchDomain(domain, matchMode: exactDns ? DomainMatchMode.exact : null);
+          domainMap[key]!.blockDns = true;
+          currentDomain = key;
         }
         continue;
       }
-      if (httpHostRe.hasMatch(trimmed)) {
-        final needle = httpHostRe.firstMatch(trimmed)!.group(1)!;
-        final domain = currentDomain ?? _domainFromHttpNeedle(needle);
+      if (isHttpPort && (httpHostRe.hasMatch(trimmed) || trimmed.contains('--hex-string'))) {
+        final httpHex = dnsHexRe.firstMatch(trimmed);
+        String? domain = currentDomain;
+        DomainMatchMode? inferredMode;
+        if (httpHex != null) {
+          domain ??= _domainFromHttpExactHex(httpHex.group(1)!);
+          inferredMode = DomainMatchMode.exact;
+        } else if (httpHostRe.hasMatch(trimmed)) {
+          final needle = httpHostRe.firstMatch(trimmed)!.group(1)!;
+          domain ??= _domainFromHttpNeedle(needle);
+          if (needle.startsWith('.')) inferredMode = DomainMatchMode.loose;
+        }
         if (domain != null) {
-          touchDomain(domain);
-          domainMap[DomainStringRules.normalize(domain)]!.blockHttp = true;
-          currentDomain = DomainStringRules.normalize(domain);
+          final key = DomainStringRules.normalize(domain);
+          touchDomain(domain, matchMode: inferredMode);
+          domainMap[key]!.blockHttp = true;
+          currentDomain = key;
         }
         continue;
       }
-      if (httpsSniRe.hasMatch(trimmed)) {
-        final sni = httpsSniRe.firstMatch(trimmed)!.group(1)!;
-        final domain = currentDomain ?? DomainStringRules.normalize(sni);
-        if (DomainStringRules.isValidDomain(domain)) {
-          touchDomain(domain);
-          domainMap[domain]!.blockHttps = true;
-          currentDomain = domain;
+      if (isHttpsPort && (httpsSniRe.hasMatch(trimmed) || trimmed.contains('--hex-string'))) {
+        final httpsHex = dnsHexRe.firstMatch(trimmed);
+        String? domain = currentDomain;
+        DomainMatchMode? inferredMode;
+        if (httpsHex != null) {
+          domain ??= _domainFromHttpsExactHex(httpsHex.group(1)!);
+          inferredMode = DomainMatchMode.exact;
+        } else if (httpsSniRe.hasMatch(trimmed)) {
+          final sni = httpsSniRe.firstMatch(trimmed)!.group(1)!;
+          domain ??= DomainStringRules.normalize(sni);
+          inferredMode = DomainMatchMode.loose;
+        }
+        if (domain != null && DomainStringRules.isValidDomain(domain)) {
+          final key = DomainStringRules.normalize(domain);
+          touchDomain(domain, matchMode: inferredMode);
+          domainMap[key]!.blockHttps = true;
+          currentDomain = key;
         }
         continue;
       }
@@ -827,6 +863,7 @@ class FirewallService {
           blockDns: d.blockDns,
           blockHttp: d.blockHttp,
           blockHttps: d.blockHttps,
+          matchMode: d.matchMode,
         ));
       }
     }
@@ -865,7 +902,13 @@ class FirewallService {
       if (blockInput) draft.blockInput = true;
     }
 
-    void touchDomain(String domain, {bool dns = false, bool http = false, bool https = false}) {
+    void touchDomain(
+      String domain, {
+      bool dns = false,
+      bool http = false,
+      bool https = false,
+      DomainMatchMode? matchMode,
+    }) {
       final key = DomainStringRules.normalize(domain);
       if (key.isEmpty || !DomainStringRules.isValidDomain(key)) return;
       final draft = domainMap.putIfAbsent(key, () {
@@ -875,6 +918,7 @@ class FirewallService {
       if (dns) draft.blockDns = true;
       if (http) draft.blockHttp = true;
       if (https) draft.blockHttps = true;
+      if (matchMode != null) draft.matchMode = matchMode;
     }
 
     final stringRe = RegExp(r'STRING\s+match\s+"([^"]+)"', caseSensitive: false);
@@ -888,21 +932,34 @@ class FirewallService {
       final stringMatch = stringRe.firstMatch(raw);
       if (stringMatch != null) {
         final needle = stringMatch.group(1)!;
-        final isDns = RegExp(r'\bdpt:53\b').hasMatch(raw) || hexRe.hasMatch(needle);
+        final isDns = RegExp(r'\bdpt:53\b').hasMatch(raw);
         final isHttp = RegExp(r'\bdpt:80\b').hasMatch(raw);
         final isHttps = RegExp(r'\bdpt:443\b').hasMatch(raw);
         String? domain;
+        DomainMatchMode? mode;
         if (hexRe.hasMatch(needle)) {
-          domain = _domainFromDnsHex(needle);
+          final bare = needle.replaceAll('|', '');
+          if (isHttps) {
+            domain = _domainFromHttpsExactHex(needle);
+            mode = DomainMatchMode.exact;
+          } else if (isHttp) {
+            domain = _domainFromHttpExactHex(needle);
+            mode = DomainMatchMode.exact;
+          } else {
+            domain = _domainFromDnsHex(needle);
+            mode = bare.endsWith('00') ? DomainMatchMode.exact : DomainMatchMode.loose;
+          }
         } else {
           domain = _domainFromHttpNeedle(needle);
+          if (needle.startsWith('.')) mode = DomainMatchMode.loose;
         }
         if (domain != null) {
           touchDomain(
             domain,
-            dns: isDns,
-            http: isHttp || (!isDns && !isHttps),
+            dns: isDns || (!isHttp && !isHttps && hexRe.hasMatch(needle)),
+            http: isHttp || (!isDns && !isHttps && !hexRe.hasMatch(needle)),
             https: isHttps,
+            matchMode: mode,
           );
         }
         continue;
@@ -938,6 +995,7 @@ class FirewallService {
             blockDns: domainMap[key]!.blockDns,
             blockHttp: domainMap[key]!.blockHttp,
             blockHttps: domainMap[key]!.blockHttps,
+            matchMode: domainMap[key]!.matchMode,
           ),
       ],
     );
@@ -984,6 +1042,7 @@ class FirewallService {
             blockDns: d.blockDns,
             blockHttp: d.blockHttp,
             blockHttps: d.blockHttps,
+            matchMode: d.matchMode,
             createdAt: d.createdAt,
           );
         } else {
@@ -992,6 +1051,9 @@ class FirewallService {
           if (d.blockDns) existing.blockDns = true;
           if (d.blockHttp) existing.blockHttp = true;
           if (d.blockHttps) existing.blockHttps = true;
+          if (d.matchMode == DomainMatchMode.exact) {
+            existing.matchMode = DomainMatchMode.exact;
+          }
         }
       }
     }
@@ -1045,12 +1107,47 @@ class FirewallService {
     } else if (s.startsWith('.')) {
       s = s.substring(1);
     }
+    // 去掉可能残留的 CR
+    s = s.replaceAll('\r', '').replaceAll('\n', '');
     final d = DomainStringRules.normalize(s);
     return DomainStringRules.isValidDomain(d) ? d : null;
   }
 
+  /// 精准 HTTP hex：`Host: domain\r` → domain。
+  static String? _domainFromHttpExactHex(String hex) {
+    final bytes = _decodeHexBytes(hex);
+    if (bytes == null || bytes.isEmpty) return null;
+    final text = String.fromCharCodes(bytes);
+    return _domainFromHttpNeedle(text);
+  }
+
+  /// 精准 HTTPS SNI hex：`|00LL|` + ascii host → domain。
+  static String? _domainFromHttpsExactHex(String hex) {
+    final bytes = _decodeHexBytes(hex);
+    if (bytes == null || bytes.length < 3) return null;
+    final len = (bytes[0] << 8) | bytes[1];
+    if (len <= 0 || bytes.length < 2 + len) return null;
+    final host = String.fromCharCodes(bytes.sublist(2, 2 + len));
+    final d = DomainStringRules.normalize(host);
+    return DomainStringRules.isValidDomain(d) ? d : null;
+  }
+
+  static List<int>? _decodeHexBytes(String hex) {
+    var s = hex.trim();
+    if (s.startsWith('|')) s = s.substring(1);
+    if (s.endsWith('|')) s = s.substring(0, s.length - 1);
+    if (s.isEmpty || s.length.isOdd) return null;
+    final bytes = <int>[];
+    for (var i = 0; i + 2 <= s.length; i += 2) {
+      final v = int.tryParse(s.substring(i, i + 2), radix: 16);
+      if (v == null) return null;
+      bytes.add(v);
+    }
+    return bytes;
+  }
+
   static String? _domainFromDnsHex(String hex) {
-    // |076578616d706c6503636f6d| → example.com
+    // |076578616d706c6503636f6d| 或带根 null |…00| → example.com
     var s = hex.trim();
     if (s.startsWith('|')) s = s.substring(1);
     if (s.endsWith('|')) s = s.substring(0, s.length - 1);
@@ -1059,8 +1156,9 @@ class FirewallService {
     var i = 0;
     while (i + 2 <= s.length) {
       final len = int.tryParse(s.substring(i, i + 2), radix: 16);
-      if (len == null || len <= 0) return null;
+      if (len == null) return null;
       i += 2;
+      if (len == 0) break; // 根标签，精准 QNAME 结尾
       if (i + len * 2 > s.length) return null;
       final bytes = <int>[];
       for (var b = 0; b < len; b++) {
@@ -1249,47 +1347,111 @@ class FirewallService {
     return out.join('\n');
   }
 
-  /// 用 heredoc 直接写入远程文件，避免 base64 编解码。
+  /// 写入远程文件：逐条短 `printf` 追加。
+  ///
+  /// 日志已证实：大块/批量命令会触发 `SSH connection closed`。
+  /// 小米 dropbear 对 exec 命令长度很苛刻（常见上限约 1KB），因此：
+  /// - 每次 SSH 只跑一条短命令
+  /// - 单段正文约 180 字符（留出引号转义与 `sh -c` 外壳）
   Future<CommandResult> writeFile(String path, String content) async {
     final tmp = '$path.xrf.tmp';
-    var marker = 'XRF_EOF_${DateTime.now().microsecondsSinceEpoch}';
-    while (content.contains(marker)) {
-      marker = 'XRF_EOF_${DateTime.now().microsecondsSinceEpoch}_${content.hashCode.abs()}';
-    }
     final body = content.endsWith('\n') ? content : '$content\n';
-    final cmd = 'mkdir -p /tmp/xrf && cat > $tmp <<\'$marker\'\n'
-        '$body'
-        '$marker\n'
-        'chmod 755 $tmp && mv $tmp $path && sync && echo WRITE_OK';
-    return session.run(cmd);
+
+    // dropbear MAX_CMD_LEN 常见 1024；`sh -c 'printf %s '\''…'\'' >> …'` 有固定开销
+    const chunkSize = 180;
+    final init = await session.run(
+      'mkdir -p /tmp/xrf && rm -f $tmp && : > $tmp && echo INIT_OK',
+      timeout: const Duration(seconds: 15),
+    );
+    if (!init.combined.contains('INIT_OK')) {
+      return CommandResult(
+        command: 'writeFile:init',
+        stdout: init.stdout,
+        stderr: '初始化临时文件失败\n${init.stderr}',
+        exitCode: init.exitCode ?? 1,
+      );
+    }
+
+    final total = (body.length + chunkSize - 1) ~/ chunkSize;
+    for (var i = 0, n = 0; i < body.length; i += chunkSize, n++) {
+      final end = i + chunkSize > body.length ? body.length : i + chunkSize;
+      final chunk = body.substring(i, end);
+      final cmd = 'printf %s ${shSingleQuote(chunk)} >> $tmp';
+      // silent：避免把 firewall.user 正文刷进运行日志；超长命令本身也会加重会话负担
+      final r = await session.run(
+        cmd,
+        timeout: const Duration(seconds: 15),
+        silent: true,
+      );
+      if (r.exitCode != null && r.exitCode != 0) {
+        return CommandResult(
+          command: 'writeFile:chunk $n/$total',
+          stdout: r.stdout,
+          stderr: '分块写入失败 ($n/$total, len=${cmd.length})\n${r.stderr}',
+          exitCode: r.exitCode,
+        );
+      }
+    }
+
+    return session.run(
+      'chmod 755 $tmp && mv $tmp $path && echo WRITE_OK',
+      timeout: const Duration(seconds: 15),
+    );
   }
 
   // ---------------------------------------------------------------- 高层操作
+
+  /// 在已有 SSH 会话上排队，逐条执行命令（不拼成超长 `sh -c`）。
+  Future<CommandResult?> _runQueued(
+    List<String> cmds, {
+    required String label,
+    Duration timeout = const Duration(seconds: 20),
+    bool silent = false,
+  }) async {
+    if (cmds.isEmpty) return null;
+    CommandResult? last;
+    for (var i = 0; i < cmds.length; i++) {
+      last = await session.run(
+        cmds[i],
+        timeout: timeout,
+        silent: silent,
+      );
+      if (last.exitCode != null && last.exitCode != 0 && last.exitCode != 124) {
+        // iptables -D 找不到规则时常非 0，调用方多数可忽略；真正通道关闭会抛异常
+      }
+    }
+    return last;
+  }
 
   /// 应用封禁：执行规则 -> 写持久化 -> 校验。
   ///
   /// [extraStripIps] / [extraStripMacs]：刚从列表删除的目标，需一并从 firewall.user 清掉，
   /// 否则随后的 firewall reload 会把残留行加回运行时。
+  ///
+  /// [reloadFirewall] 默认 false：避免小米路由 reload 打断 SSH。
+  /// 需要验证开机脚本时，可在「持久化」页单独点重启防火墙。
   Future<OperationReport> applyAll(
     List<BlockTarget> targets, {
     List<DomainBlock> domains = const [],
     Iterable<String> extraStripIps = const [],
     Iterable<String> extraStripMacs = const [],
     Iterable<String> extraStripDomains = const [],
+    bool reloadFirewall = false,
   }) async {
     final steps = <CommandResult>[];
     final active = targets.where((t) => t.enabled).toList();
     final activeDomains = domains.where((t) => t.enabled).toList();
-    for (final t in active) {
-      for (final cmd in buildBlockCommands(t)) {
-        steps.add(await session.run(cmd));
-      }
-    }
-    for (final d in activeDomains) {
-      for (final cmd in DomainStringRules.buildBlockCommands(d)) {
-        steps.add(await session.run(cmd));
-      }
-    }
+
+    final runtimeCmds = <String>[
+      for (final t in active) ...buildBlockCommands(t),
+      for (final d in activeDomains) ...DomainStringRules.buildBlockCommands(d),
+    ];
+    final runtime = await _runQueued(
+      runtimeCmds,
+      label: 'apply runtime IP ${active.length} / domain ${activeDomains.length}',
+    );
+    if (runtime != null) steps.add(runtime);
+
     // 持久化：清掉「已禁用 / 刚删除」目标的历史行，再写受管块，避免 reload 加回
     final existing = (await session.run('cat $firewallUserPath 2>/dev/null')).combined;
     final disabled = targets.where((t) => !t.enabled).toList();
@@ -1306,14 +1468,28 @@ class FirewallService {
       ...disabledDomains.map((t) => DomainStringRules.normalize(t.domain)),
       ...extraStripDomains.map(DomainStringRules.normalize),
     }.where((e) => e.isNotEmpty).toSet();
-    for (final d in [
-      ...disabledDomains,
-      ...extraStripDomains.map((name) => DomainBlock(domain: name, enabled: false)),
-    ]) {
-      for (final cmd in DomainStringRules.buildUnblockCommands(d)) {
-        steps.add(await session.run(cmd));
-      }
-    }
+
+    final stripRuntimeCmds = <String>[
+      for (final d in [
+        ...disabledDomains,
+        ...extraStripDomains.map((name) => DomainBlock(domain: name, enabled: false)),
+      ])
+        ...DomainStringRules.buildUnblockCommands(d),
+      // 无 reload 时也清掉已删目标的现网残留
+      for (final ip in stripIps) ...[
+        _purgeIpDrops('FORWARD', ip),
+        _purgeIpDrops('INPUT', ip),
+      ],
+      for (final mac in stripMacs.where((m) => m.trim().isNotEmpty))
+        'if command -v ebtables >/dev/null 2>&1; then '
+            'i=0; while [ \$i -lt 20 ]; do '
+            'ebtables -t filter -D FORWARD -s ${mac.trim().toLowerCase()} -j DROP 2>/dev/null || '
+            'ebtables -t filter -D FORWARD -d ${mac.trim().toLowerCase()} -j DROP 2>/dev/null || break; '
+            'i=\$((i+1)); done; fi',
+    ];
+    final stripRuntime = await _runQueued(stripRuntimeCmds, label: 'strip disabled');
+    if (stripRuntime != null) steps.add(stripRuntime);
+
     var cleanedBody = removeLegacyIpLines(
       stripManagedBlock(existing),
       stripIps,
@@ -1323,29 +1499,28 @@ class FirewallService {
     final merged = mergeWithDedup(cleanedBody, active, domains: activeDomains);
     final write = await writeFile(firewallUserPath, merged);
     steps.add(write);
-    // 重载以验证脚本可执行（firewall reload 会重新执行 firewall.user）
-    final reload = await session.run(
-        '(/etc/init.d/firewall reload || fw3 reload) >/dev/null 2>&1; iptables -L FORWARD -n | head -20');
-    steps.add(reload);
-    // reload 后若应删除目标又出现，再强制清一次运行时
-    for (final ip in stripIps) {
-      steps.add(await session.run(_purgeIpDrops('FORWARD', ip)));
-      steps.add(await session.run(_purgeIpDrops('INPUT', ip)));
-    }
-    for (final mac in stripMacs.where((m) => m.trim().isNotEmpty)) {
-      final m = mac.trim().toLowerCase();
-      steps.add(await session.run(
-        'if command -v ebtables >/dev/null 2>&1; then '
-        'i=0; while [ \$i -lt 20 ]; do '
-        'ebtables -t filter -D FORWARD -s $m -j DROP 2>/dev/null || '
-        'ebtables -t filter -D FORWARD -d $m -j DROP 2>/dev/null || break; '
-        'i=\$((i+1)); done; fi',
-      ));
-    }
-    for (final name in stripDomains) {
-      for (final cmd in DomainStringRules.buildUnblockCommands(DomainBlock(domain: name))) {
-        steps.add(await session.run(cmd));
-      }
+
+    if (reloadFirewall) {
+      // 可选：验证脚本；小米路由上常会打断 SSH，默认关闭
+      final reload = await session.run(
+          '(/etc/init.d/firewall reload || fw3 reload) >/dev/null 2>&1; iptables -L FORWARD -n | head -20');
+      steps.add(reload);
+      final postReloadCmds = <String>[
+        for (final ip in stripIps) ...[
+          _purgeIpDrops('FORWARD', ip),
+          _purgeIpDrops('INPUT', ip),
+        ],
+        for (final mac in stripMacs.where((m) => m.trim().isNotEmpty))
+          'if command -v ebtables >/dev/null 2>&1; then '
+              'i=0; while [ \$i -lt 20 ]; do '
+              'ebtables -t filter -D FORWARD -s ${mac.trim().toLowerCase()} -j DROP 2>/dev/null || '
+              'ebtables -t filter -D FORWARD -d ${mac.trim().toLowerCase()} -j DROP 2>/dev/null || break; '
+              'i=\$((i+1)); done; fi',
+        for (final name in stripDomains)
+          ...DomainStringRules.buildUnblockCommands(DomainBlock(domain: name)),
+      ];
+      final postReload = await _runQueued(postReloadCmds, label: 'post-reload strip');
+      if (postReload != null) steps.add(postReload);
     }
 
     final snap = await snapshot();
@@ -1357,7 +1532,9 @@ class FirewallService {
       ok: ok,
       steps: steps,
       message: ok
-          ? '规则已插入 FORWARD/INPUT 首条并写入 $firewallUserPath，防火墙 reload 后仍生效。'
+          ? (reloadFirewall
+              ? '规则已插入并写入 $firewallUserPath，已 reload 验证。'
+              : '规则已插入 FORWARD/INPUT 并写入 $firewallUserPath（未 reload，避免断线）。')
           : '部分步骤未达预期，请查看命令记录与核查结果。',
       snapshot: snap,
       audit: audit,
@@ -1374,16 +1551,14 @@ class FirewallService {
     List<DomainBlock> remainingDomains = const [],
   }) async {
     final steps = <CommandResult>[];
-    for (final t in targets) {
-      for (final cmd in buildUnblockCommands(t)) {
-        steps.add(await session.run(cmd));
-      }
-    }
-    for (final d in removedDomains) {
-      for (final cmd in DomainStringRules.buildUnblockCommands(d)) {
-        steps.add(await session.run(cmd));
-      }
-    }
+    final unblock = await _runQueued(
+      [
+        for (final t in targets) ...buildUnblockCommands(t),
+        for (final d in removedDomains) ...DomainStringRules.buildUnblockCommands(d),
+      ],
+      label: 'remove runtime',
+    );
+    if (unblock != null) steps.add(unblock);
     final existing = (await session.run('cat $firewallUserPath 2>/dev/null')).combined;
     final removedIps = targets.map((t) => t.ip).toSet();
     final removedMacs = targets.map((t) => t.mac).where((m) => m.trim().isNotEmpty);
@@ -1412,31 +1587,23 @@ class FirewallService {
         .where((t) => snap.forwardBlocked(t.ip) || snap.inputBlocked(t.ip) || snap.persisted(t.ip))
         .toList();
     final residualDomains = removedDomains.where((d) {
-      final probe = DomainBlock(
-        domain: d.domain,
-        enabled: true,
-        blockDns: true,
-        blockHttp: true,
-        blockHttps: true,
-      );
-      return DomainStringRules.livePresent(snap, probe, kind: 'dns') ||
-          DomainStringRules.livePresent(snap, probe, kind: 'http') ||
-          DomainStringRules.livePresent(snap, probe, kind: 'https') ||
-          DomainStringRules.persisted(snap, probe, kind: 'dns') ||
-          DomainStringRules.persisted(snap, probe, kind: 'https') ||
-          DomainStringRules.persisted(snap, probe, kind: 'http');
+      final live = snap.rules.map((r) => '${r.chain} ${r.target} ${r.raw}').join('\n');
+      return DomainStringRules.textHasDomainRule(live, d.domain, kind: 'dns') ||
+          DomainStringRules.textHasDomainRule(live, d.domain, kind: 'http') ||
+          DomainStringRules.textHasDomainRule(live, d.domain, kind: 'https') ||
+          DomainStringRules.textHasDomainRule(snap.firewallUser, d.domain, kind: 'dns') ||
+          DomainStringRules.textHasDomainRule(snap.firewallUser, d.domain, kind: 'http') ||
+          DomainStringRules.textHasDomainRule(snap.firewallUser, d.domain, kind: 'https');
     }).toList();
     if (residual.isNotEmpty || residualDomains.isNotEmpty) {
-      for (final t in residual) {
-        for (final cmd in buildUnblockCommands(t)) {
-          steps.add(await session.run(cmd));
-        }
-      }
-      for (final d in residualDomains) {
-        for (final cmd in DomainStringRules.buildUnblockCommands(d)) {
-          steps.add(await session.run(cmd));
-        }
-      }
+      final residualUnblock = await _runQueued(
+        [
+          for (final t in residual) ...buildUnblockCommands(t),
+          for (final d in residualDomains) ...DomainStringRules.buildUnblockCommands(d),
+        ],
+        label: 'remove residual',
+      );
+      if (residualUnblock != null) steps.add(residualUnblock);
       final again = (await session.run('cat $firewallUserPath 2>/dev/null')).combined;
       var cleanedAgain = removeLegacyIpLines(
         stripManagedBlock(again),
@@ -1458,19 +1625,13 @@ class FirewallService {
         .where((t) => snap.forwardBlocked(t.ip) || snap.inputBlocked(t.ip) || snap.persisted(t.ip))
         .toList();
     final stillDomains = removedDomains.where((d) {
-      final probe = DomainBlock(
-        domain: d.domain,
-        enabled: true,
-        blockDns: true,
-        blockHttp: true,
-        blockHttps: true,
-      );
-      return DomainStringRules.livePresent(snap, probe, kind: 'dns') ||
-          DomainStringRules.livePresent(snap, probe, kind: 'http') ||
-          DomainStringRules.livePresent(snap, probe, kind: 'https') ||
-          DomainStringRules.persisted(snap, probe, kind: 'dns') ||
-          DomainStringRules.persisted(snap, probe, kind: 'http') ||
-          DomainStringRules.persisted(snap, probe, kind: 'https');
+      final live = snap.rules.map((r) => '${r.chain} ${r.target} ${r.raw}').join('\n');
+      return DomainStringRules.textHasDomainRule(live, d.domain, kind: 'dns') ||
+          DomainStringRules.textHasDomainRule(live, d.domain, kind: 'http') ||
+          DomainStringRules.textHasDomainRule(live, d.domain, kind: 'https') ||
+          DomainStringRules.textHasDomainRule(snap.firewallUser, d.domain, kind: 'dns') ||
+          DomainStringRules.textHasDomainRule(snap.firewallUser, d.domain, kind: 'http') ||
+          DomainStringRules.textHasDomainRule(snap.firewallUser, d.domain, kind: 'https');
     }).toList();
     final ok = write.combined.contains('WRITE_OK') && stillThere.isEmpty && stillDomains.isEmpty;
     final residualNames = [
@@ -1486,6 +1647,48 @@ class FirewallService {
           : '删除未完全成功，残留：${residualNames.join(", ")}。请查看命令记录。',
       snapshot: snap,
       audit: _audit(remaining, snap),
+    );
+  }
+
+  /// 只重应用单个域名（改「精准/含子域」用）：清该域旧规则 → 按新模式插入 → 写持久化。
+  ///
+  /// 切勿走 [applyAll]：全量重打所有 IP/域名会排队上百条 SSH，界面会一直 busy 像卡死。
+  Future<OperationReport> reapplyDomain(
+    DomainBlock old,
+    DomainBlock next, {
+    required List<BlockTarget> targets,
+    required List<DomainBlock> domains,
+  }) async {
+    final steps = <CommandResult>[];
+    final cmds = <String>[
+      // 无论新旧模式，先把该域名两种变体清掉
+      ...DomainStringRules.buildUnblockCommands(old),
+      if (DomainStringRules.normalize(old.domain) !=
+          DomainStringRules.normalize(next.domain))
+        ...DomainStringRules.buildUnblockCommands(next),
+      if (next.enabled) ...DomainStringRules.buildInsertCommands(next),
+    ];
+    final runtime = await _runQueued(
+      cmds,
+      label: 'reapply domain ${next.domain}',
+      timeout: const Duration(seconds: 15),
+      silent: true,
+    );
+    if (runtime != null) steps.add(runtime);
+
+    final persist = await syncPersistence(targets, domains: domains);
+    steps.addAll(persist.steps);
+    final snap = await snapshot();
+    final liveOk = !next.enabled || DomainStringRules.fullyLive(snap, next);
+    final persistOk = !next.enabled || DomainStringRules.fullyPersisted(snap, next);
+    return OperationReport(
+      title: '更新域名 ${next.domain}',
+      ok: persist.ok && liveOk && persistOk,
+      steps: steps,
+      message: persist.ok && liveOk && persistOk
+          ? '已按「${next.matchMode.label}」更新 ${next.domain}'
+          : '已写入配置，但 ${next.domain} 仍可能未完全生效（运行时=${liveOk ? "OK" : "缺"} 持久化=${persistOk ? "OK" : "缺"}）',
+      snapshot: snap,
     );
   }
 
@@ -1515,6 +1718,84 @@ class FirewallService {
       ok: w.combined.contains('WRITE_OK'),
       steps: [w],
       message: '已将当前封禁列表（含域名 string）写入 $firewallUserPath。',
+    );
+  }
+
+  /// 一键愈合专用：只补「缺失」的现网规则 + 写持久化，**不** firewall reload。
+  ///
+  /// - 现网补洞只用 `-I` 插入，不做重量级 purge（避免路由 CPU 打满 / SSH 被掐）
+  /// - 持久化用分块 printf 写文件（避免单条命令过长撑爆 dropbear）
+  Future<OperationReport> healGaps(
+    List<BlockTarget> targets, {
+    List<DomainBlock> domains = const [],
+    required Snapshot snap,
+  }) async {
+    final steps = <CommandResult>[];
+    var missingIps =
+        targets.where((t) => t.enabled && !snap.forwardBlocked(t.ip)).toList();
+    var missingDomains = domains
+        .where((t) => t.enabled && !DomainStringRules.fullyLive(snap, t))
+        .toList();
+
+    // 先写持久化（按当前 matchMode 重写受管块），再补现网
+    final persist = await syncPersistence(targets, domains: domains);
+    steps.addAll(persist.steps);
+
+    Future<void> patchRuntime(List<BlockTarget> ips, List<DomainBlock> doms) async {
+      final runtimeCmds = <String>[
+        for (final t in ips) ...[
+          'iptables -I FORWARD 1 -s ${t.ip} -j DROP',
+          'iptables -I FORWARD 1 -d ${t.ip} -j DROP',
+          if (t.blockInput) 'iptables -I INPUT 1 -s ${t.ip} -j DROP',
+        ],
+        // purge 旧模式 + 按当前模式插入，避免精准/含子域残留导致检测永远对不齐
+        for (final d in doms) ...DomainStringRules.buildBlockCommands(d),
+      ];
+      final runtime = await _runQueued(
+        runtimeCmds,
+        label: 'heal runtime IP ${ips.length} / domain ${doms.length}',
+        timeout: const Duration(seconds: 20),
+        silent: true,
+      );
+      if (runtime != null) steps.add(runtime);
+    }
+
+    await patchRuntime(missingIps, missingDomains);
+
+    var after = await snapshot();
+    // 仍缺则再补一轮（只打仍缺失的）
+    missingIps =
+        targets.where((t) => t.enabled && !after.forwardBlocked(t.ip)).toList();
+    missingDomains = domains
+        .where((t) => t.enabled && !DomainStringRules.fullyLive(after, t))
+        .toList();
+    if (missingIps.isNotEmpty || missingDomains.isNotEmpty) {
+      await patchRuntime(missingIps, missingDomains);
+      after = await snapshot();
+    }
+
+    final stillLiveNames = [
+      ...targets.where((t) => t.enabled && !after.forwardBlocked(t.ip)).map((t) => t.ip),
+      ...domains
+          .where((t) => t.enabled && !DomainStringRules.fullyLive(after, t))
+          .map((t) => t.domain),
+    ];
+    final stillPersistNames = [
+      ...targets.where((t) => t.enabled && !after.persisted(t.ip)).map((t) => t.ip),
+      ...domains
+          .where((t) => t.enabled && !DomainStringRules.fullyPersisted(after, t))
+          .map((t) => t.domain),
+    ];
+    final ok = persist.ok && stillLiveNames.isEmpty && stillPersistNames.isEmpty;
+    return OperationReport(
+      title: '一键愈合（写持久化 + 补现网）',
+      ok: ok,
+      steps: steps,
+      message: ok
+          ? '已补齐缺失规则并写入 $firewallUserPath。'
+          : '愈合未完全对齐：生效缺 [${stillLiveNames.join(", ")}]；'
+              '持久化缺 [${stillPersistNames.join(", ")}]',
+      snapshot: after,
     );
   }
 
@@ -1581,4 +1862,5 @@ class _ParsedDomainDraft {
   bool blockDns = false;
   bool blockHttp = false;
   bool blockHttps = false;
+  DomainMatchMode matchMode = DomainMatchMode.loose;
 }

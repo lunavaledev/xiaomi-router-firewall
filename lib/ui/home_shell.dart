@@ -488,7 +488,7 @@ class _BottomBar extends StatelessWidget {
           ),
           child: Row(
             children: [
-              if (controller.busy) ...[
+              if (controller.busy || controller.backgroundWorking) ...[
                 SizedBox(
                   width: 13,
                   height: 13,

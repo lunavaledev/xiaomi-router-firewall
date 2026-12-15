@@ -13,7 +13,7 @@
 | **ARP / 接口** | 查看 ARP 表与网络接口信息 |
 | **实时连接** | 读取 `/proc/net/nf_conntrack`，只读查看活动连接 |
 | **运行日志** | 查看应用与远程操作日志 |
-| **公网健康** | WAN 口上下行速率与在线时长趋势（ECharts） |
+| **公网健康** | 近 15 分～24 小时上下行双曲线，断网用红色竖带标注 |
 | **基本信息** | 主机、内核、型号、序列号、WAN IP 等快照 |
 | **密码推算** | 由设备 SN 推算 SSH / Telnet 初始 root 密码（社区公开算法） |
 
@@ -70,7 +70,7 @@ packaging/
   linux/            # dpkg-deb → .deb
 assets/
   brand/            # 应用图标
-  echarts/          # 公网健康图表脚本
+  echarts/          # 图表脚本资源
 docs/screenshots/   # README 截图
 ```
 

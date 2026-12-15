@@ -1,4 +1,4 @@
-/// 运行日志独立页：默认暂停；动态时可看全量活动；完整展示每行内容。
+/// 日志页：运行日志 + 本地命中日志（Tab 切换）。
 library;
 
 import 'dart:async';
@@ -7,6 +7,7 @@ import 'dart:ui' show PointerDeviceKind;
 import 'package:material_ui/material_ui.dart';
 
 import '../../services/app_controller.dart';
+import '../../services/hit_log_history.dart';
 import '../theme.dart';
 import '../widgets/common.dart';
 
@@ -26,7 +27,9 @@ class LogsPage extends StatefulWidget {
   State<LogsPage> createState() => _LogsPageState();
 }
 
-class _LogsPageState extends State<LogsPage> {
+class _LogsPageState extends State<LogsPage> with SingleTickerProviderStateMixin {
+  late final TabController _tabs;
+
   /// 动态跟随；默认暂停，便于查阅。
   bool _live = false;
 
@@ -39,10 +42,13 @@ class _LogsPageState extends State<LogsPage> {
   Timer? _pollTimer;
 
   AppController get _c => widget.controller;
+  bool get _onRunLog => _tabs.index == 0;
 
   @override
   void initState() {
     super.initState();
+    _tabs = TabController(length: 2, vsync: this);
+    _tabs.addListener(_onTabChanged);
     _c.logTick.addListener(_onLogTick);
     // 默认暂停也要拉齐当前全文，避免空白。
     _pullFromController(scroll: false, force: true);
@@ -53,6 +59,8 @@ class _LogsPageState extends State<LogsPage> {
   void dispose() {
     _pollTimer?.cancel();
     _c.logRemoteCommands = false;
+    _tabs.removeListener(_onTabChanged);
+    _tabs.dispose();
     _c.logTick.removeListener(_onLogTick);
     _scrollController.dispose();
     super.dispose();
@@ -66,15 +74,22 @@ class _LogsPageState extends State<LogsPage> {
       widget.controller.logTick.addListener(_onLogTick);
     }
     if (widget.active != oldWidget.active) {
-      if (widget.active) {
+      if (widget.active && _onRunLog) {
         _pullFromController(scroll: _live, force: true);
       }
       _syncPollTimer();
     }
   }
 
+  void _onTabChanged() {
+    if (!_tabs.indexIsChanging) {
+      setState(() {});
+      _syncPollTimer();
+    }
+  }
+
   void _onLogTick() {
-    if (!mounted) return;
+    if (!mounted || !_onRunLog) return;
     if (_live) {
       _pullFromController(scroll: true);
     } else {
@@ -83,7 +98,7 @@ class _LogsPageState extends State<LogsPage> {
   }
 
   void _updateHeartbeatFlag() {
-    _c.logRemoteCommands = widget.active && _live;
+    _c.logRemoteCommands = widget.active && _live && _onRunLog;
   }
 
   /// 活跃且动态时 300ms 轮询，防止 notify 丢失导致 UI 停住。
@@ -91,9 +106,9 @@ class _LogsPageState extends State<LogsPage> {
     _pollTimer?.cancel();
     _pollTimer = null;
     _updateHeartbeatFlag();
-    if (!widget.active || !_live) return;
+    if (!widget.active || !_live || !_onRunLog) return;
     _pollTimer = Timer.periodic(const Duration(milliseconds: 300), (_) {
-      if (!mounted || !_live) return;
+      if (!mounted || !_live || !_onRunLog) return;
       final src = _c.logs;
       if (src.length != _lines.length ||
           (src.isNotEmpty && _lines.isNotEmpty && src.last != _lines.last)) {
@@ -155,13 +170,35 @@ class _LogsPageState extends State<LogsPage> {
     });
   }
 
-  void _clear() {
+  void _clearRunLogs() {
     _c.clearLogs();
     setState(() {
       _lines = const [];
       _frozenLen = 0;
       _lastUiAt = DateTime.now();
     });
+  }
+
+  Future<void> _clearHitLogs() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('清空命中日志'),
+        content: const Text('将删除本机已保存的命中记录，不影响封禁规则与运行日志。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('清空'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await _c.clearHitLogs();
   }
 
   /// 将一条日志里的换行拆成多行，避免长输出被挤在一行看不全。
@@ -196,60 +233,235 @@ class _LogsPageState extends State<LogsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final pending =
-        (!_live && _c.logs.length > _frozenLen) ? _c.logs.length - _frozenLen : 0;
+    return ListenableBuilder(
+      listenable: Listenable.merge([_c.hitLogTick, _c.logTick]),
+      builder: (context, _) {
+        final onRun = _onRunLog;
+        final hitCount = _c.hitLogs.length;
+        final pending = (!onRun || _live)
+            ? 0
+            : (_c.logs.length > _frozenLen ? _c.logs.length - _frozenLen : 0);
 
-    final syncAt = _c.lastAutoRefreshAt;
-    final sync = syncAt == null ? '' : ' · 同步 ${formatHms(syncAt)}';
-    final stamp = _lastUiAt == null ? sync : ' · 刷新 ${formatHms(_lastUiAt!)}$sync';
-    final String subtitle;
-    if (_live) {
-      subtitle = _lines.isEmpty
-          ? '动态查看中 · 暂无记录$stamp'
-          : '动态查看中 · 共 ${_lines.length} 条$stamp';
-    } else if (_lines.isEmpty && pending == 0) {
-      subtitle = '已暂停 · 暂无记录';
-    } else if (pending > 0) {
-      subtitle = '已暂停 · 显示 ${_lines.length} 条 · 后台新增 $pending 条';
-    } else {
-      subtitle = '已暂停 · 共 ${_lines.length} 条';
-    }
+        final syncAt = _c.lastAutoRefreshAt;
+        final sync = syncAt == null ? '' : ' · 同步 ${formatHms(syncAt)}';
+        final stamp =
+            _lastUiAt == null ? sync : ' · 刷新 ${formatHms(_lastUiAt!)}$sync';
 
-    return Padding(
-      padding: AppTokens.pagePadding,
-      child: SectionCard(
-        title: '运行日志',
-        subtitle: subtitle,
-        expand: true,
-        padding: AppTokens.sectionPadding,
-        actions: [
-          StatusPill(
-            label: _live ? '动态中' : '已暂停',
-            color: _live ? SemanticColors.ok(context) : SemanticColors.muted(context),
-            icon: _live ? Icons.play_arrow : Icons.pause,
-            dense: true,
-          ),
-          if (!_live && pending > 0)
-            OutlinedButton.icon(
-              onPressed: _refreshFrozen,
-              icon: const Icon(Icons.refresh, size: 16),
-              label: Text('刷新 +$pending'),
+        final String? subtitle;
+        final List<Widget> actions;
+        if (onRun) {
+          if (_live) {
+            subtitle = _lines.isEmpty ? '暂无记录$stamp' : '共 ${_lines.length} 条$stamp';
+          } else if (_lines.isEmpty && pending == 0) {
+            subtitle = '暂无记录';
+          } else if (pending > 0) {
+            subtitle = '显示 ${_lines.length} 条 · 后台新增 $pending 条';
+          } else {
+            subtitle = '共 ${_lines.length} 条';
+          }
+          actions = [
+            StatusPill(
+              label: _live ? '动态中' : '已暂停',
+              color: _live
+                  ? SemanticColors.ok(context)
+                  : SemanticColors.muted(context),
+              icon: _live ? Icons.play_arrow : Icons.pause,
+              dense: true,
             ),
-          OutlinedButton.icon(
-            onPressed: _toggleLive,
-            icon: Icon(_live ? Icons.pause : Icons.play_arrow, size: 16),
-            label: Text(_live ? '暂停' : '动态查看'),
+            if (!_live && pending > 0)
+              OutlinedButton.icon(
+                onPressed: _refreshFrozen,
+                icon: const Icon(Icons.refresh, size: 16),
+                label: Text('刷新 +$pending'),
+              ),
+            OutlinedButton.icon(
+              onPressed: _toggleLive,
+              icon: Icon(_live ? Icons.pause : Icons.play_arrow, size: 16),
+              label: Text(_live ? '暂停' : '动态查看'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _lines.isEmpty && _c.logs.isEmpty ? null : _clearRunLogs,
+              icon: const Icon(Icons.clear_all, size: 16),
+              label: const Text('清空日志'),
+            ),
+          ];
+        } else {
+          subtitle = '本地保存 · 保留 ${HitLogHistory.keep.inDays} 天';
+          actions = [
+            OutlinedButton.icon(
+              onPressed: hitCount == 0 ? null : _clearHitLogs,
+              icon: const Icon(Icons.clear_all, size: 16),
+              label: const Text('清空'),
+            ),
+          ];
+        }
+
+        return Padding(
+          padding: AppTokens.pagePadding,
+          child: SectionCard(
+            title: '日志',
+            subtitle: subtitle,
+            expand: true,
+            padding: AppTokens.sectionPadding,
+            actions: actions,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: SizedBox(
+                    height: 32,
+                    child: TabBar(
+                      controller: _tabs,
+                      isScrollable: true,
+                      tabAlignment: TabAlignment.start,
+                      labelPadding: const EdgeInsets.symmetric(horizontal: 12),
+                      tabs: [
+                        const Tab(text: '运行日志'),
+                        Tab(text: hitCount == 0 ? '命中日志' : '命中日志（$hitCount）'),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Expanded(
+                  child: TabBarView(
+                    controller: _tabs,
+                    children: [
+                      _LogViewport(
+                        lines: _flattenLogLines(_lines),
+                        controller: _scrollController,
+                      ),
+                      _HitLogPane(controller: _c, active: widget.active && !onRun),
+                    ],
+                  ),
+                ),
+              ],
+            ),
           ),
-          OutlinedButton.icon(
-            onPressed: _lines.isEmpty && _c.logs.isEmpty ? null : _clear,
-            icon: const Icon(Icons.clear_all, size: 16),
-            label: const Text('清空日志'),
-          ),
-        ],
-        child: _LogViewport(
-          lines: _flattenLogLines(_lines),
-          controller: _scrollController,
-        ),
+        );
+      },
+    );
+  }
+}
+
+class _HitLogPane extends StatelessWidget {
+  const _HitLogPane({
+    required this.controller,
+    required this.active,
+  });
+
+  final AppController controller;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    final entries = controller.hitLogs.recent();
+    if (entries.isEmpty) {
+      return const EmptyState(
+        icon: Icons.notifications_none_outlined,
+        title: '暂无命中记录',
+        hint: '启用封禁目标后，命中增量会写入本机日志。',
+      );
+    }
+    return _HitLogList(entries: entries);
+  }
+}
+
+class _HitLogList extends StatelessWidget {
+  const _HitLogList({required this.entries});
+
+  final List<HitLogEntry> entries;
+
+  static const _mono = TextStyle(
+    fontFamily: 'Menlo',
+    fontFamilyFallback: ['Consolas', 'DejaVu Sans Mono', 'Courier New'],
+    fontSize: 12.5,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = SemanticColors.muted(context);
+    final danger = SemanticColors.danger(context);
+
+    return SingleChildScrollView(
+      child: StretchWidth(
+        builder: (context, avail) {
+          // 时间≈150 + 目标≈160 + 规则≈220 + 新增≈70 + 累计≈80 + 边距≈80；备注吃剩余。
+          final noteWidth =
+              flexColumnWidth(avail, reserved: 760, min: 100, max: 1200);
+          return DataTable(
+            headingRowHeight: 28,
+            dataRowMinHeight: 28,
+            dataRowMaxHeight: 30,
+            horizontalMargin: 8,
+            columnSpacing: 22,
+            columns: const [
+              DataColumn(label: Text('时间')),
+              DataColumn(label: Text('目标')),
+              DataColumn(label: Text('规则')),
+              DataColumn(label: Text('备注')),
+              DataColumn(label: Text('新增'), numeric: true),
+              DataColumn(label: Text('累计'), numeric: true),
+            ],
+            rows: [
+              for (final e in entries)
+                DataRow(
+                  cells: [
+                    DataCell(Text(
+                      formatYmdHms(e.at),
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: muted,
+                        fontFamily: 'Menlo',
+                      ),
+                    )),
+                    DataCell(SelectableText(e.target, style: _mono)),
+                    DataCell(Text(
+                      e.rule.trim().isEmpty ? '—' : e.rule.trim(),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontFamily: 'Menlo',
+                        color: e.rule.trim().isEmpty ? muted : null,
+                      ),
+                    )),
+                    DataCell(SizedBox(
+                      width: noteWidth,
+                      child: Text(
+                        e.note.trim().isEmpty ? '—' : e.note.trim(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: e.note.trim().isEmpty ? muted : null,
+                        ),
+                      ),
+                    )),
+                    DataCell(Text(
+                      '+${e.delta}',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w700,
+                        color: danger,
+                        fontFamily: 'Menlo',
+                        fontFamilyFallback: const ['Consolas', 'Courier New'],
+                      ),
+                    )),
+                    DataCell(Text(
+                      '${e.total}',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: muted,
+                        fontFamily: 'Menlo',
+                      ),
+                    )),
+                  ],
+                ),
+            ],
+          );
+        },
       ),
     );
   }

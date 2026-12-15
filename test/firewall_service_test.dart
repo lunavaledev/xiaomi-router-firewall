@@ -176,6 +176,10 @@ num   pkts bytes target     prot opt in     out     source               destina
       expect(snap.inputBlocked('192.168.1.165'), isFalse);
       expect(snap.persisted('192.168.1.165'), isTrue);
       expect(snap.persisted('165.154.6.81'), isFalse);
+      expect(
+        snap.hitRuleSummary('192.168.1.165'),
+        'FORWARD#1 -s · FORWARD#2 -d',
+      );
     });
   });
 }

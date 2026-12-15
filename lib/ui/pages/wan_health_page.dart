@@ -1,4 +1,4 @@
-/// 公网健康页：近 24h 连通时间线与探测状态。
+/// 公网健康页：近 24h 网速曲线（断网红色竖带）与探测状态。
 library;
 
 import 'package:flutter/services.dart';
@@ -28,6 +28,17 @@ class WanHealthPage extends StatefulWidget {
 }
 
 class _WanHealthPageState extends State<WanHealthPage> {
+  static const _ranges = <({String label, Duration window})>[
+    (label: '15分', window: Duration(minutes: 15)),
+    (label: '1小时', window: Duration(hours: 1)),
+    (label: '3小时', window: Duration(hours: 3)),
+    (label: '6小时', window: Duration(hours: 6)),
+    (label: '12小时', window: Duration(hours: 12)),
+    (label: '24小时', window: Duration(hours: 24)),
+  ];
+
+  Duration _window = const Duration(hours: 1);
+
   @override
   void didUpdateWidget(covariant WanHealthPage oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -49,10 +60,10 @@ class _WanHealthPageState extends State<WanHealthPage> {
 
   Widget _buildBody(BuildContext context) {
     final c = widget.controller;
-    final summary = c.wanUptime.summary();
-    final series = c.wanUptime.series();
-    final times = c.wanUptime.seriesTimes();
-    final outages = c.wanUptime.outages();
+    final window = _window;
+    final summary = c.wanUptime.summary(window: window);
+    final samples = c.wanUptime.recentSamples(window: window);
+    final outages = c.wanUptime.outages(window: window);
     final ipChanges = c.wanPublicIpHistory.recentChanges(limit: 8);
     final onlineNow = c.lastPublicOnline;
 
@@ -79,14 +90,26 @@ class _WanHealthPageState extends State<WanHealthPage> {
           ),
           const SizedBox(height: 10),
           SectionCard(
-            title: '近 24 小时公网在线',
+            title: '最近 ${_rangeTitle(window)}网速',
             subtitle: _uptimeSubtitle(c, summary),
+            actions: [
+              for (final r in _ranges)
+                _RangeChip(
+                  label: r.label,
+                  selected: r.window == window,
+                  onSelected: () {
+                    if (_window == r.window) return;
+                    setState(() => _window = r.window);
+                  },
+                ),
+            ],
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (summary.sampledCount > 0) ...[
                   _StatChips(
                     ratio: summary.ratio,
+                    coverageRatio: summary.coverageRatio,
                     outageCount: outages.length,
                     longestOutage: _longestOutage(outages),
                     sampledMinutes: summary.sampledMinutes,
@@ -94,10 +117,10 @@ class _WanHealthPageState extends State<WanHealthPage> {
                   const SizedBox(height: 12),
                 ],
                 WanUptimeChart(
-                  series: series,
-                  times: times,
+                  samples: samples,
+                  window: window,
                   active: widget.active,
-                  height: 44,
+                  height: 148,
                 ),
                 if (outages.isNotEmpty) ...[
                   const SizedBox(height: 12),
@@ -109,16 +132,12 @@ class _WanHealthPageState extends State<WanHealthPage> {
           const SizedBox(height: 10),
           SectionCard(
             title: '公网 IP 变化',
-            subtitle: ipChanges.isEmpty
-                ? (c.connected ? '采样中，变化后会显示在这里' : '未连接')
-                : '近 ${ipChanges.length} 次记录',
+            subtitle: c.connected ? null : '未连接',
             child: ipChanges.isEmpty
                 ? EmptyState(
                     icon: Icons.swap_horiz_outlined,
                     title: c.connected ? '暂无 IP 变化' : '尚未连接路由器',
-                    hint: c.connected
-                        ? '首次探测到公网 IP 或地址变更后会出现记录。'
-                        : '连接路由器后显示。',
+                    hint: c.connected ? '首次探测到公网 IP 或地址变更后会出现记录。' : '连接路由器后显示。',
                   )
                 : _PublicIpChangeList(events: ipChanges),
           ),
@@ -141,6 +160,11 @@ class _WanHealthPageState extends State<WanHealthPage> {
     return best;
   }
 
+  String _rangeTitle(Duration window) {
+    if (window.inMinutes < 60) return '${window.inMinutes} 分钟';
+    return '${window.inHours} 小时';
+  }
+
   String _uptimeSubtitle(
     AppController c,
     ({
@@ -149,15 +173,16 @@ class _WanHealthPageState extends State<WanHealthPage> {
       int onlineSamples,
       int sampledCount,
       double ratio,
-    }) s,
+      double coverageRatio,
+    })
+    s,
   ) {
     if (s.sampledCount <= 0) {
       return c.connected ? '采样中…' : '未连接';
     }
     final onlineH = s.onlineMinutes ~/ 60;
     final onlineM = s.onlineMinutes % 60;
-    final pct = (s.ratio * 100).toStringAsFixed(0);
-    return '有数据时段在线约 $onlineH小时$onlineM分（$pct%）· 采样 ${s.sampledCount} 次';
+    return '所选时段在线约 $onlineH小时$onlineM分';
   }
 
   String _wanIpLine(AppController c) {
@@ -173,6 +198,41 @@ class _WanHealthPageState extends State<WanHealthPage> {
       return c.lastPublicOnline == false ? '无网，暂不可探测' : '正在探测…';
     }
     return ip;
+  }
+}
+
+class _RangeChip extends StatelessWidget {
+  const _RangeChip({
+    required this.label,
+    required this.selected,
+    required this.onSelected,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final border = SemanticColors.border(context);
+    return ChoiceChip(
+      label: Text(
+        label,
+        style: TextStyle(
+          fontSize: 11.5,
+          fontWeight: FontWeight.w700,
+          color: selected ? Colors.white : scheme.onSurface,
+        ),
+      ),
+      selected: selected,
+      showCheckmark: false,
+      visualDensity: VisualDensity.compact,
+      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      side: BorderSide(color: selected ? scheme.primary : border),
+      selectedColor: scheme.primary,
+      onSelected: (_) => onSelected(),
+    );
   }
 }
 
@@ -196,8 +256,8 @@ class _StatusStrip extends StatelessWidget {
     final onlineColor = online == null
         ? SemanticColors.info(context)
         : (online!
-            ? SemanticColors.ok(context)
-            : SemanticColors.danger(context));
+              ? SemanticColors.ok(context)
+              : SemanticColors.danger(context));
 
     return Wrap(
       spacing: 16,
@@ -209,8 +269,8 @@ class _StatusStrip extends StatelessWidget {
           icon: online == true
               ? Icons.cloud_done_outlined
               : (online == false
-                  ? Icons.cloud_off_outlined
-                  : Icons.cloud_sync_outlined),
+                    ? Icons.cloud_off_outlined
+                    : Icons.cloud_sync_outlined),
           label: onlineLabel,
           color: onlineColor,
         ),
@@ -273,9 +333,8 @@ class _InlineFact extends StatelessWidget {
             onPressed: () async {
               await Clipboard.setData(ClipboardData(text: value.trim()));
               if (!context.mounted) return;
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('已复制$label')),
-              );
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(SnackBar(content: Text('已复制$label')));
             },
             icon: const Icon(Icons.copy_outlined, size: 14),
           ),
@@ -287,12 +346,14 @@ class _InlineFact extends StatelessWidget {
 class _StatChips extends StatelessWidget {
   const _StatChips({
     required this.ratio,
+    required this.coverageRatio,
     required this.outageCount,
     required this.longestOutage,
     required this.sampledMinutes,
   });
 
   final double ratio;
+  final double coverageRatio;
   final int outageCount;
   final Duration? longestOutage;
   final int sampledMinutes;
@@ -301,9 +362,9 @@ class _StatChips extends StatelessWidget {
   Widget build(BuildContext context) {
     final sampledH = sampledMinutes ~/ 60;
     final sampledM = sampledMinutes % 60;
-    final longest = longestOutage == null
-        ? '—'
-        : _fmtDuration(longestOutage!);
+    final coverPct = (coverageRatio * 100).toStringAsFixed(0);
+    final longest = longestOutage == null ? '—' : _fmtDuration(longestOutage!);
+    final sampledLabel = sampledH > 0 ? '$sampledH小时$sampledM分' : '$sampledM分';
     return Wrap(
       spacing: 8,
       runSpacing: 8,
@@ -319,14 +380,11 @@ class _StatChips extends StatelessWidget {
           emphasize: outageCount > 0,
           danger: outageCount > 0,
         ),
-        _Chip(
-          label: '最长中断',
-          value: longest,
-          emphasize: outageCount > 0,
-        ),
+        _Chip(label: '最长中断', value: longest, emphasize: outageCount > 0),
         _Chip(
           label: '有数据',
-          value: sampledH > 0 ? '$sampledH小时$sampledM分' : '$sampledM分',
+          value: '$sampledLabel · $coverPct%',
+          emphasize: coverageRatio < 0.99,
         ),
       ],
     );
@@ -365,8 +423,8 @@ class _Chip extends StatelessWidget {
     final valueColor = danger
         ? SemanticColors.danger(context)
         : (emphasize
-            ? Theme.of(context).colorScheme.onSurface
-            : Theme.of(context).colorScheme.onSurface);
+              ? Theme.of(context).colorScheme.onSurface
+              : Theme.of(context).colorScheme.onSurface);
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
@@ -399,64 +457,65 @@ class _PublicIpChangeList extends StatelessWidget {
 
   final List<WanPublicIpEvent> events;
 
+  static const _mono = TextStyle(
+    fontFamily: 'Menlo',
+    fontFamilyFallback: ['Consolas', 'DejaVu Sans Mono', 'Courier New'],
+    fontSize: 12.5,
+  );
+
   @override
   Widget build(BuildContext context) {
     final muted = SemanticColors.muted(context);
-    final border = SemanticColors.border(context);
-    final info = SemanticColors.info(context);
 
-    return Container(
-      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(AppTokens.radiusSm),
-        border: Border.all(color: border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (var i = 0; i < events.length; i++) ...[
-            if (i > 0) Divider(height: 12, color: border),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: Icon(Icons.circle, size: 7, color: info),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        _ymdHm(events[i].at),
-                        style: TextStyle(fontSize: 12, color: muted, height: 1.3),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        events[i].previousIp.isEmpty
-                            ? events[i].ip
-                            : '${events[i].ip}  ←  ${events[i].previousIp}',
-                        style: const TextStyle(
-                          fontSize: 12.5,
-                          fontFamily: 'Menlo',
-                          fontFamilyFallback: ['Consolas', 'Courier New'],
-                          height: 1.3,
-                        ),
-                      ),
-                      if (events[i].previousIp.isEmpty)
-                        Text(
-                          '首次记录',
-                          style: TextStyle(fontSize: 11.5, color: muted),
-                        ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
+    return StretchWidth(
+      builder: (context, avail) {
+        final noteWidth =
+            flexColumnWidth(avail, reserved: 420, min: 80, max: 400);
+        return DataTable(
+          headingRowHeight: 28,
+          dataRowMinHeight: 28,
+          dataRowMaxHeight: 30,
+          horizontalMargin: 8,
+          columnSpacing: 22,
+          columns: const [
+            DataColumn(label: Text('时间')),
+            DataColumn(label: Text('公网 IP')),
+            DataColumn(label: Text('原地址')),
+            DataColumn(label: Text('说明')),
           ],
-        ],
-      ),
+          rows: [
+            for (final e in events)
+              DataRow(
+                cells: [
+                  DataCell(Text(
+                    _ymdHm(e.at),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: muted,
+                      fontFamily: 'Menlo',
+                    ),
+                  )),
+                  DataCell(SelectableText(e.ip, style: _mono)),
+                  DataCell(Text(
+                    e.previousIp.isEmpty ? '—' : e.previousIp,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontFamily: 'Menlo',
+                      color: e.previousIp.isEmpty ? muted : null,
+                    ),
+                  )),
+                  DataCell(SizedBox(
+                    width: noteWidth,
+                    child: Text(
+                      e.previousIp.isEmpty ? '首次记录' : '地址变更',
+                      style: TextStyle(fontSize: 12, color: muted),
+                    ),
+                  )),
+                ],
+              ),
+          ],
+        );
+      },
     );
   }
 
@@ -475,50 +534,68 @@ class _OutageList extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final muted = SemanticColors.muted(context);
-    final border = SemanticColors.border(context);
-    final danger = SemanticColors.danger(context);
     // 列表按时间倒序，最近掉线在上。
     final items = [...outages]..sort((a, b) => b.start.compareTo(a.start));
 
-    return Container(
-      padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(AppTokens.radiusSm),
-        border: Border.all(color: border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
-            '最近掉线',
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: muted,
-            ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Text(
+          '最近掉线',
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w600,
+            color: muted,
           ),
-          const SizedBox(height: 6),
-          for (var i = 0; i < items.length; i++) ...[
-            if (i > 0) Divider(height: 12, color: border),
-            Row(
-              children: [
-                Icon(Icons.circle, size: 7, color: danger),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '${_ymdHm(items[i].start)} – ${_hm(items[i].end)}',
-                    style: const TextStyle(fontSize: 12.5, height: 1.3),
-                  ),
-                ),
-                Text(
-                  _fmt(items[i].start, items[i].end),
-                  style: TextStyle(fontSize: 12, color: muted),
-                ),
+        ),
+        const SizedBox(height: 6),
+        StretchWidth(
+          builder: (context, avail) {
+            return DataTable(
+              headingRowHeight: 28,
+              dataRowMinHeight: 28,
+              dataRowMaxHeight: 30,
+              horizontalMargin: 8,
+              columnSpacing: 22,
+              columns: const [
+                DataColumn(label: Text('开始')),
+                DataColumn(label: Text('结束')),
+                DataColumn(label: Text('时长')),
+                DataColumn(label: Text('采样'), numeric: true),
               ],
-            ),
-          ],
-        ],
-      ),
+              rows: [
+                for (final o in items)
+                  DataRow(
+                    cells: [
+                      DataCell(Text(
+                        _ymdHm(o.start),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontFamily: 'Menlo',
+                        ),
+                      )),
+                      DataCell(Text(
+                        _ymdHm(o.end),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontFamily: 'Menlo',
+                        ),
+                      )),
+                      DataCell(Text(
+                        _fmt(o.start, o.end),
+                        style: TextStyle(fontSize: 12, color: muted),
+                      )),
+                      DataCell(Text(
+                        '${o.samples}',
+                        style: TextStyle(fontSize: 12, color: muted),
+                      )),
+                    ],
+                  ),
+              ],
+            );
+          },
+        ),
+      ],
     );
   }
 

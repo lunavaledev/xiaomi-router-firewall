@@ -24,6 +24,10 @@ void main() {
         DomainStringRules.dnsHexString('example.com'),
         '|076578616d706c6503636f6d|',
       );
+      expect(
+        DomainStringRules.dnsHexString('example.com', withRootNull: true),
+        '|076578616d706c6503636f6d00|',
+      );
     });
 
     test('buildBlockCommands covers selected channels', () {
@@ -39,6 +43,24 @@ void main() {
       expect(cmds.any((c) => c.contains('-D ') && c.contains('--dport 443')), isTrue);
     });
 
+    test('exact match mode uses length-prefixed / QNAME-window rules', () {
+      final cmds = DomainStringRules.buildBlockCommands(
+        DomainBlock(
+          domain: 'example.com',
+          matchMode: DomainMatchMode.exact,
+          blockDns: true,
+          blockHttp: true,
+          blockHttps: true,
+        ),
+      );
+      final inserts = cmds.where((c) => c.contains('-I ')).toList();
+      expect(inserts.any((c) => c.contains('076578616d706c6503636f6d00') && c.contains('--dport 53')), isTrue);
+      expect(inserts.any((c) => c.contains('--dport 80') && c.contains(DomainStringRules.httpExactHostHex('example.com'))), isTrue);
+      expect(inserts.any((c) => c.contains('--dport 443') && c.contains('|000b6578616d706c652e636f6d|')), isTrue);
+      expect(inserts.any((c) => c.contains('".example.com"')), isFalse);
+      expect(inserts.any((c) => c.contains('--string "example.com"')), isFalse);
+    });
+
     test('httpMatchStrings covers apex and subdomain host', () {
       expect(DomainStringRules.httpMatchStrings('baidu.com'), ['Host: baidu.com', '.baidu.com']);
       expect(DomainStringRules.textHasCompleteHttpRules(
@@ -46,6 +68,14 @@ void main() {
         'baidu.com',
       ), isTrue);
       expect(DomainStringRules.textHasCompleteHttpRules('Host: baidu.com', 'baidu.com'), isFalse);
+      expect(
+        DomainStringRules.textHasCompleteHttpRules(
+          DomainStringRules.httpExactHostHex('baidu.com'),
+          'baidu.com',
+          mode: DomainMatchMode.exact,
+        ),
+        isTrue,
+      );
     });
 
     test('persistence block embeds domain-string rules', () {
@@ -54,16 +84,23 @@ void main() {
         domains: [DomainBlock(domain: 'ads.example.com')],
       );
       expect(block.contains('domain-string'), isTrue);
-      expect(block.contains('ads.example.com'), isTrue);
+      expect(block.contains('ads.example.com loose'), isTrue);
       expect(block.contains('--dport 53'), isTrue);
       expect(block.contains('--dport 443'), isTrue);
+
+      final exact = FirewallService.renderPersistenceBlockStatic(
+        const [],
+        domains: [DomainBlock(domain: 'ads.example.com', matchMode: DomainMatchMode.exact)],
+      );
+      expect(exact.contains('ads.example.com exact'), isTrue);
+      expect(exact.contains('|000f'), isTrue); // SNI length prefix for ads.example.com (15)
     });
 
     test('removeLegacyDomainLines strips matching rows', () {
       const body = '''
 # keep
 iptables -I FORWARD 1 -s 1.2.3.4 -j DROP
-# --- domain ads.example.com
+# --- domain ads.example.com loose
 iptables -I FORWARD 1 -p udp --dport 53 -m string --hex-string "|03616473076578616d706c6503636f6d|" --algo bm --to 65535 --icase -j DROP
 iptables -I FORWARD 1 -p tcp --dport 80 -m string --string "Host: ads.example.com" --algo bm --icase -j DROP
 iptables -I FORWARD 1 -p tcp --dport 80 -m string --string ".ads.example.com" --algo bm --icase -j DROP

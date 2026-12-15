@@ -106,6 +106,22 @@ class BlockTarget {
       );
 }
 
+/// 域名匹配方式：非精准（含子域）/ 精准（仅本域名）。
+enum DomainMatchMode {
+  /// 非精准：父域规则可覆盖其子域（DNS 子串 / HTTP `.domain` / HTTPS SNI 子串）。
+  loose,
+
+  /// 精准：尽量只匹配该完整域名（HTTP Host+CR、HTTPS SNI 长度前缀、DNS QNAME 窗口）。
+  exact,
+}
+
+extension DomainMatchModeLabel on DomainMatchMode {
+  String get key => this == DomainMatchMode.exact ? 'exact' : 'loose';
+  String get label => this == DomainMatchMode.exact ? '精准' : '含子域';
+  static DomainMatchMode fromKey(String? v) =>
+      v == 'exact' ? DomainMatchMode.exact : DomainMatchMode.loose;
+}
+
 /// 域名 string 拦截目标（DNS / HTTP Host / HTTPS SNI）。
 class DomainBlock {
   DomainBlock({
@@ -115,6 +131,7 @@ class DomainBlock {
     this.blockDns = true,
     this.blockHttp = true,
     this.blockHttps = true,
+    this.matchMode = DomainMatchMode.loose,
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
@@ -124,6 +141,7 @@ class DomainBlock {
   bool blockDns;
   bool blockHttp;
   bool blockHttps;
+  DomainMatchMode matchMode;
   final DateTime createdAt;
 
   Map<String, dynamic> toJson() => {
@@ -133,6 +151,7 @@ class DomainBlock {
         'blockDns': blockDns,
         'blockHttp': blockHttp,
         'blockHttps': blockHttps,
+        'matchMode': matchMode.key,
         'createdAt': createdAt.toIso8601String(),
       };
 
@@ -143,6 +162,7 @@ class DomainBlock {
         blockDns: j['blockDns'] as bool? ?? true,
         blockHttp: j['blockHttp'] as bool? ?? true,
         blockHttps: j['blockHttps'] as bool? ?? true,
+        matchMode: DomainMatchModeLabel.fromKey(j['matchMode'] as String?),
         createdAt: DateTime.tryParse(j['createdAt'] as String? ?? ''),
       );
 
@@ -153,6 +173,7 @@ class DomainBlock {
     bool? blockDns,
     bool? blockHttp,
     bool? blockHttps,
+    DomainMatchMode? matchMode,
     DateTime? createdAt,
   }) =>
       DomainBlock(
@@ -162,6 +183,7 @@ class DomainBlock {
         blockDns: blockDns ?? this.blockDns,
         blockHttp: blockHttp ?? this.blockHttp,
         blockHttps: blockHttps ?? this.blockHttps,
+        matchMode: matchMode ?? this.matchMode,
         createdAt: createdAt ?? this.createdAt,
       );
 }
@@ -316,6 +338,20 @@ class Snapshot {
           r.target == 'DROP' &&
           (_matchIp(r.source, ip) || _matchIp(r.destination, ip)))
       .fold<int>(0, (s, r) => s + r.packets);
+
+  /// 命中日志用：匹配该 IP 的 FORWARD DROP 规则摘要，如 `FORWARD#12 -s · FORWARD#13 -d`。
+  String hitRuleSummary(String ip) {
+    final parts = <String>[];
+    for (final r in rules) {
+      if (r.chain != 'FORWARD' || r.target != 'DROP') continue;
+      final asSrc = _matchIp(r.source, ip);
+      final asDst = _matchIp(r.destination, ip);
+      if (!asSrc && !asDst) continue;
+      final dir = asSrc && asDst ? '-s/-d' : (asSrc ? '-s' : '-d');
+      parts.add('${r.chain}#${r.lineNumber} $dir');
+    }
+    return parts.join(' · ');
+  }
 
   /// 是否已写入持久化文件中「实际生效的规则行」（忽略注释行）。
   bool persisted(String ip) => firewallUser

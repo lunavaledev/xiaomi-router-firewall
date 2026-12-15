@@ -22,6 +22,8 @@ class BlockListRules {
   static const _flagDns = 'dns';
   static const _flagHttp = 'http';
   static const _flagHttps = 'https';
+  static const _flagExact = 'exact';
+  static const _flagLoose = 'loose';
 
   /// 导出规则文本：注释头 + IP 行 + 域名行。
   static String encode(
@@ -31,7 +33,8 @@ class BlockListRules {
     final buf = StringBuffer()
       ..writeln('# Xiaomi Firewall Manager · 封禁规则')
       ..writeln('# IP：一行一个 IPv4；可选「IP 备注」')
-      ..writeln('# 域名：domain 名称 [dns] [http] [https] [备注]')
+      ..writeln('# 域名：domain 名称 [dns] [http] [https] [exact|loose] [备注]')
+      ..writeln('#       exact=精准本域；loose/省略=含子域（默认）')
       ..writeln('#       也可直接写合法域名；未写通道时默认三通道全开')
       ..writeln();
 
@@ -53,6 +56,7 @@ class BlockListRules {
         if (d.blockDns) _flagDns,
         if (d.blockHttp) _flagHttp,
         if (d.blockHttps) _flagHttps,
+        if (d.matchMode == DomainMatchMode.exact) _flagExact,
       ];
       final note = d.note.trim();
       final parts = <String>['domain', name, ...flags, if (note.isNotEmpty) note];
@@ -155,43 +159,60 @@ class BlockListRules {
   /// 从「域名 [flags...] [note...]」解析 DomainBlock。
   ///
   /// 若出现任一 dns/http/https 标志，仅启用写出的通道；
-  /// 若完全没有标志，默认三通道全开（便于手写简表）。
+  /// 若完全没有通道标志，默认三通道全开（便于手写简表）。
+  /// `exact` / `loose` 为匹配方式，不计入通道标志。
   static DomainBlock? _parseDomainTokens(List<String> tokens) {
     if (tokens.isEmpty) return null;
     final name = DomainStringRules.normalize(tokens.first);
     if (!DomainStringRules.isValidDomain(name)) return null;
 
-    var sawFlag = false;
+    var sawChannel = false;
     var dns = false;
     var http = false;
     var https = false;
+    var matchMode = DomainMatchMode.loose;
     final noteParts = <String>[];
+
+    bool isChannel(String p) =>
+        p == _flagDns || p == _flagHttp || p == _flagHttps;
+    bool isMode(String p) => p == _flagExact || p == _flagLoose;
 
     for (final raw in tokens.skip(1)) {
       final t = raw.trim().toLowerCase();
       if (t == _flagDns) {
-        sawFlag = true;
+        sawChannel = true;
         dns = true;
         continue;
       }
       if (t == _flagHttp) {
-        sawFlag = true;
+        sawChannel = true;
         http = true;
         continue;
       }
       if (t == _flagHttps) {
-        sawFlag = true;
+        sawChannel = true;
         https = true;
         continue;
       }
-      // 逗号粘连：dns,http,https
+      if (t == _flagExact) {
+        matchMode = DomainMatchMode.exact;
+        continue;
+      }
+      if (t == _flagLoose) {
+        matchMode = DomainMatchMode.loose;
+        continue;
+      }
+      // 逗号粘连：dns,http,https,exact
       if (t.contains(',') &&
-          t.split(',').every((p) => p.isEmpty || p == _flagDns || p == _flagHttp || p == _flagHttps)) {
-        sawFlag = true;
+          t.split(',').every((p) => p.isEmpty || isChannel(p) || isMode(p))) {
         for (final p in t.split(',')) {
+          if (p.isEmpty) continue;
+          if (isChannel(p)) sawChannel = true;
           if (p == _flagDns) dns = true;
           if (p == _flagHttp) http = true;
           if (p == _flagHttps) https = true;
+          if (p == _flagExact) matchMode = DomainMatchMode.exact;
+          if (p == _flagLoose) matchMode = DomainMatchMode.loose;
         }
         continue;
       }
@@ -201,9 +222,10 @@ class BlockListRules {
     return DomainBlock(
       domain: name,
       note: noteParts.join(' ').trim(),
-      blockDns: sawFlag ? dns : true,
-      blockHttp: sawFlag ? http : true,
-      blockHttps: sawFlag ? https : true,
+      blockDns: sawChannel ? dns : true,
+      blockHttp: sawChannel ? http : true,
+      blockHttps: sawChannel ? https : true,
+      matchMode: matchMode,
     );
   }
 

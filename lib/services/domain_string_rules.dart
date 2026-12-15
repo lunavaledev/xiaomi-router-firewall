@@ -7,6 +7,10 @@ import '../models/models.dart';
 class DomainStringRules {
   DomainStringRules._();
 
+  /// IPv4 + UDP + DNS 头后 QNAME 起始偏移（无 IP options 时）。
+  /// 精准 DNS 用 `--from/--to` 限制窗口，避免父域 hex 命中子域查询后缀。
+  static const int dnsQnameOffsetV4 = 40;
+
   /// 规范化用户输入：去协议、路径、端口、空白，转小写，去尾点。
   static String normalize(String raw) {
     var s = raw.trim().toLowerCase();
@@ -44,15 +48,56 @@ class DomainStringRules {
   /// DNS 报文域名标签编码的 hex-string（含两侧 |）。
   ///
   /// 例：`example.com` → `|076578616d706c6503636f6d|`
-  static String dnsHexString(String domain) {
+  /// [withRootNull] 为 true 时追加根标签 `00`（精准 QNAME 用）。
+  static String dnsHexString(String domain, {bool withRootNull = false}) {
     final s = normalize(domain);
     final buf = StringBuffer('|');
-    for (final label in s.split('.')) {
+    for (final label in labelsOf(s)) {
       final bytes = label.codeUnits;
       buf.write(bytes.length.toRadixString(16).padLeft(2, '0'));
       for (final b in bytes) {
         buf.write(b.toRadixString(16).padLeft(2, '0'));
       }
+    }
+    if (withRootNull) buf.write('00');
+    buf.write('|');
+    return buf.toString();
+  }
+
+  /// 域名标签列表。
+  static List<String> labelsOf(String domain) => normalize(domain).split('.');
+
+  /// DNS QNAME 字节长度（含根 null）。
+  static int dnsQnameByteLength(String domain) {
+    final s = normalize(domain);
+    if (s.isEmpty) return 1;
+    var n = 1; // root null
+    for (final label in labelsOf(s)) {
+      n += 1 + label.length;
+    }
+    return n;
+  }
+
+  /// HTTPS SNI 长度前缀 + 主机名的 hex-string（精准匹配用）。
+  ///
+  /// 例：`example.com`（11 字节）→ `|000b6578616d706c652e636f6d|`
+  static String httpsSniExactHex(String domain) {
+    final s = normalize(domain);
+    final buf = StringBuffer('|');
+    buf.write(s.length.toRadixString(16).padLeft(4, '0'));
+    for (final b in s.codeUnits) {
+      buf.write(b.toRadixString(16).padLeft(2, '0'));
+    }
+    buf.write('|');
+    return buf.toString();
+  }
+
+  /// 精准 HTTP：`Host: domain` + CR 的 hex（避免把真实 `\r` 写进 shell / firewall.user）。
+  static String httpExactHostHex(String domain) {
+    final s = 'Host: ${normalize(domain)}\r';
+    final buf = StringBuffer('|');
+    for (final b in s.codeUnits) {
+      buf.write(b.toRadixString(16).padLeft(2, '0'));
     }
     buf.write('|');
     return buf.toString();
@@ -63,12 +108,22 @@ class DomainStringRules {
 
   /// 运行时封禁命令（幂等：先删再插）。
   static List<String> buildBlockCommands(DomainBlock t) {
-    final domain = normalize(t.domain);
     final cmds = <String>[...buildUnblockCommands(t)];
     if (!t.enabled) return cmds;
+    cmds.addAll(buildInsertCommands(t));
+    return cmds;
+  }
+
+  /// 仅插入（不先 purge）。愈合补洞用，避免在路由上狂扫 iptables。
+  static List<String> buildInsertCommands(DomainBlock t) {
+    if (!t.enabled) return const [];
+    final domain = normalize(t.domain);
+    final cmds = <String>[];
+    final exact = t.matchMode == DomainMatchMode.exact;
 
     if (t.blockDns) {
-      final hex = dnsHexString(domain);
+      // 精准 DNS：带根 null 的 QNAME。不用 --from/--to（小米 dropbear/旧 xt_string 常不支持，会导致规则插不进去）。
+      final hex = dnsHexString(domain, withRootNull: exact);
       cmds.add(
         'iptables -I FORWARD 1 -p udp --dport 53 '
         '-m string --hex-string "$hex" --algo bm --to 65535 --icase -j DROP',
@@ -79,28 +134,41 @@ class DomainStringRules {
       );
     }
     if (t.blockHttp) {
-      for (final needle in httpMatchStrings(domain)) {
-        final host = shellQuote(needle);
+      if (exact) {
+        final hex = httpExactHostHex(domain);
         cmds.add(
           'iptables -I FORWARD 1 -p tcp --dport 80 '
-          '-m string --string "$host" --algo bm --icase -j DROP',
+          '-m string --hex-string "$hex" --algo bm --icase -j DROP',
         );
+      } else {
+        for (final needle in httpMatchStrings(domain)) {
+          final host = shellQuote(needle);
+          cmds.add(
+            'iptables -I FORWARD 1 -p tcp --dport 80 '
+            '-m string --string "$host" --algo bm --icase -j DROP',
+          );
+        }
       }
     }
     if (t.blockHttps) {
-      final sni = shellQuote(domain);
-      cmds.add(
-        'iptables -I FORWARD 1 -p tcp --dport 443 '
-        '-m string --string "$sni" --algo bm --to 512 -j DROP',
-      );
+      if (exact) {
+        final hex = httpsSniExactHex(domain);
+        cmds.add(
+          'iptables -I FORWARD 1 -p tcp --dport 443 '
+          '-m string --hex-string "$hex" --algo bm --to 512 -j DROP',
+        );
+      } else {
+        final sni = shellQuote(domain);
+        cmds.add(
+          'iptables -I FORWARD 1 -p tcp --dport 443 '
+          '-m string --string "$sni" --algo bm --to 512 -j DROP',
+        );
+      }
     }
     return cmds;
   }
 
-  /// HTTP Host 匹配串：apex + 子域。
-  ///
-  /// - `Host: baidu.com` → 精确本域
-  /// - `.baidu.com` → `Host: www.baidu.com` / `a.b.baidu.com` 等子域
+  /// 非精准 HTTP Host 匹配串：`Host: baidu.com` + `.baidu.com`（覆盖子域）。
   static List<String> httpMatchStrings(String domain) {
     final d = normalize(domain);
     if (d.isEmpty) return const [];
@@ -108,21 +176,46 @@ class DomainStringRules {
   }
 
   /// 运行时解封命令（按规格反复 -D）。
+  ///
+  /// 无论当前模式，两种变体一并清掉，便于切换「精准/含子域」后幂等重建。
   static List<String> buildUnblockCommands(DomainBlock t) {
     final domain = normalize(t.domain);
     final cmds = <String>[];
-    final hex = dnsHexString(domain);
+    final hexLoose = dnsHexString(domain);
+    final hexExact = dnsHexString(domain, withRootNull: true);
+    final from = dnsQnameOffsetV4;
+    final to = from + dnsQnameByteLength(domain);
     final sni = shellQuote(domain);
+    final sniHex = httpsSniExactHex(domain);
+    final httpExactHex = httpExactHostHex(domain);
 
-    // 无论当前勾选如何，解封时把该域名相关 string 规则清干净
     cmds.add(_purgeExact(
       'FORWARD',
-      '-p udp --dport 53 -m string --hex-string "$hex" --algo bm --to 65535 --icase -j DROP',
+      '-p udp --dport 53 -m string --hex-string "$hexLoose" --algo bm --to 65535 --icase -j DROP',
     ));
     cmds.add(_purgeExact(
       'INPUT',
-      '-p udp --dport 53 -m string --hex-string "$hex" --algo bm --to 65535 --icase -j DROP',
+      '-p udp --dport 53 -m string --hex-string "$hexLoose" --algo bm --to 65535 --icase -j DROP',
     ));
+    // 精准 DNS（现行：带根 null、无 --from/--to）
+    cmds.add(_purgeExact(
+      'FORWARD',
+      '-p udp --dport 53 -m string --hex-string "$hexExact" --algo bm --to 65535 --icase -j DROP',
+    ));
+    cmds.add(_purgeExact(
+      'INPUT',
+      '-p udp --dport 53 -m string --hex-string "$hexExact" --algo bm --to 65535 --icase -j DROP',
+    ));
+    // 兼容清理旧版带 --from/--to 的精准 DNS
+    cmds.add(_purgeExact(
+      'FORWARD',
+      '-p udp --dport 53 -m string --hex-string "$hexExact" --algo bm --from $from --to $to -j DROP',
+    ));
+    cmds.add(_purgeExact(
+      'INPUT',
+      '-p udp --dport 53 -m string --hex-string "$hexExact" --algo bm --from $from --to $to -j DROP',
+    ));
+
     for (final needle in httpMatchStrings(domain)) {
       final host = shellQuote(needle);
       cmds.add(_purgeExact(
@@ -132,13 +225,23 @@ class DomainStringRules {
     }
     cmds.add(_purgeExact(
       'FORWARD',
+      '-p tcp --dport 80 -m string --hex-string "$httpExactHex" --algo bm --icase -j DROP',
+    ));
+
+    cmds.add(_purgeExact(
+      'FORWARD',
       '-p tcp --dport 443 -m string --string "$sni" --algo bm --to 512 -j DROP',
+    ));
+    cmds.add(_purgeExact(
+      'FORWARD',
+      '-p tcp --dport 443 -m string --hex-string "$sniHex" --algo bm --to 512 -j DROP',
     ));
     return cmds;
   }
 
   static String _purgeExact(String chain, String spec) {
-    return 'for _ in 1 2 3 4 5 6 7 8 9 10; do '
+    // 3 次足够清掉常见重复插入；过长循环会让「改匹配方式」感觉卡死
+    return 'for _ in 1 2 3; do '
         'iptables -D $chain $spec 2>/dev/null || break; '
         'done; true';
   }
@@ -148,9 +251,11 @@ class DomainStringRules {
     final domain = normalize(t.domain);
     final lines = <String>[];
     final note = t.note.trim().isEmpty ? '' : '  # ${t.note.trim()}';
-    lines.add('# --- domain $domain$note');
+    lines.add('# --- domain $domain ${t.matchMode.key}$note');
+    final exact = t.matchMode == DomainMatchMode.exact;
+
     if (t.blockDns) {
-      final hex = dnsHexString(domain);
+      final hex = dnsHexString(domain, withRootNull: exact);
       lines.add(
         'iptables -I FORWARD 1 -p udp --dport 53 '
         '-m string --hex-string "$hex" --algo bm --to 65535 --icase -j DROP',
@@ -161,25 +266,75 @@ class DomainStringRules {
       );
     }
     if (t.blockHttp) {
-      for (final needle in httpMatchStrings(domain)) {
-        final host = shellQuote(needle);
+      if (exact) {
+        final hex = httpExactHostHex(domain);
         lines.add(
           'iptables -I FORWARD 1 -p tcp --dport 80 '
-          '-m string --string "$host" --algo bm --icase -j DROP',
+          '-m string --hex-string "$hex" --algo bm --icase -j DROP',
         );
+      } else {
+        for (final needle in httpMatchStrings(domain)) {
+          final host = shellQuote(needle);
+          lines.add(
+            'iptables -I FORWARD 1 -p tcp --dport 80 '
+            '-m string --string "$host" --algo bm --icase -j DROP',
+          );
+        }
       }
     }
     if (t.blockHttps) {
-      final sni = shellQuote(domain);
-      lines.add(
-        'iptables -I FORWARD 1 -p tcp --dport 443 '
-        '-m string --string "$sni" --algo bm --to 512 -j DROP',
-      );
+      if (exact) {
+        final hex = httpsSniExactHex(domain);
+        lines.add(
+          'iptables -I FORWARD 1 -p tcp --dport 443 '
+          '-m string --hex-string "$hex" --algo bm --to 512 -j DROP',
+        );
+      } else {
+        final sni = shellQuote(domain);
+        lines.add(
+          'iptables -I FORWARD 1 -p tcp --dport 443 '
+          '-m string --string "$sni" --algo bm --to 512 -j DROP',
+        );
+      }
     }
     return lines;
   }
 
-  /// 文本是否含任意一条 HTTP 匹配串（单行清理用）。
+  static String _bareHex(String hexWithPipes) =>
+      hexWithPipes.substring(1, hexWithPipes.length - 1);
+
+  /// DNS hex 是否作为完整匹配串出现（避免 `testin.cn` 误命中 `www.testin.cn` 的后缀）。
+  static bool _hasDnsHexToken(String text, String bareHex) {
+    if (bareHex.isEmpty || !text.contains(bareHex)) return false;
+    // iptables -S / firewall.user：--hex-string "|bare|"
+    if (text.contains('|$bareHex|')) return true;
+    // iptables -L：STRING match "|bare|" 或 STRING match bare
+    if (RegExp('STRING match\\s+"?\\|?${RegExp.escape(bareHex)}\\|?"?', caseSensitive: false)
+        .hasMatch(text)) {
+      return true;
+    }
+    return false;
+  }
+
+  /// HTTPS SNI 是否精确匹配该域名（避免父域命中子域 SNI 字符串）。
+  static bool _hasHttpsHostname(String text, String domain) {
+    final d = normalize(domain);
+    if (d.isEmpty) return false;
+    // 现网 -L
+    if (RegExp(
+      'STRING match\\s+"${RegExp.escape(d)}"',
+      caseSensitive: false,
+    ).hasMatch(text)) {
+      return true;
+    }
+    // firewall.user / -S
+    if (text.contains('--string "$d"') || text.contains("--string '$d'")) {
+      return true;
+    }
+    return false;
+  }
+
+  /// 文本是否含任意一条 HTTP 匹配串（单行清理用；含精准/非精准变体）。
   static bool textHasHttpNeedle(String text, String domain) {
     final d = normalize(domain);
     if (d.isEmpty) return false;
@@ -187,13 +342,22 @@ class DomainStringRules {
     for (final needle in httpMatchStrings(d)) {
       if (low.contains(needle.toLowerCase())) return true;
     }
-    return false;
+    final httpHex = httpExactHostHex(d);
+    return text.contains(httpHex) || text.contains(_bareHex(httpHex));
   }
 
-  /// HTTP 通道是否完整（apex + 子域两条都在）。
-  static bool textHasCompleteHttpRules(String text, String domain) {
+  /// HTTP 通道是否按指定模式完整。
+  static bool textHasCompleteHttpRules(
+    String text,
+    String domain, {
+    DomainMatchMode mode = DomainMatchMode.loose,
+  }) {
     final d = normalize(domain);
     if (d.isEmpty) return false;
+    if (mode == DomainMatchMode.exact) {
+      final hex = httpExactHostHex(d);
+      return text.contains(hex) || text.contains(_bareHex(hex));
+    }
     final low = text.toLowerCase();
     for (final needle in httpMatchStrings(d)) {
       if (!low.contains(needle.toLowerCase())) return false;
@@ -201,27 +365,50 @@ class DomainStringRules {
     return true;
   }
 
-  /// 从规则 raw / firewall.user 文本判断某域名某类规则是否存在。
+  /// 从规则 raw / firewall.user 文本判断某域名某类规则是否存在（任意模式）。
   static bool textHasDomainRule(String text, String domain, {required String kind}) {
     final d = normalize(domain);
     if (d.isEmpty) return false;
     switch (kind) {
       case 'dns':
-        final hex = dnsHexString(d);
-        // iptables -S / -L 输出可能带或不带两侧 |
-        final bare = hex.substring(1, hex.length - 1);
-        return text.contains(hex) || text.contains(bare);
+        final bareLoose = _bareHex(dnsHexString(d));
+        final bareExact = _bareHex(dnsHexString(d, withRootNull: true));
+        return _hasDnsHexToken(text, bareLoose) || _hasDnsHexToken(text, bareExact);
       case 'http':
-        // 单行清理：任一条 needle 命中即删；完整生效见 textHasCompleteHttpRules。
         return textHasHttpNeedle(text, d);
       case 'https':
-        final re = RegExp(
-          'dpt:443.*STRING match\\s+"?${RegExp.escape(d)}"?',
-          caseSensitive: false,
-        );
-        if (re.hasMatch(text)) return true;
-        return text.contains('--dport 443') &&
-            text.contains('--string "$d"');
+        final bareSni = _bareHex(httpsSniExactHex(d));
+        if (text.contains(bareSni) || text.contains('|$bareSni|')) return true;
+        return _hasHttpsHostname(text, d);
+      default:
+        return false;
+    }
+  }
+
+  /// 按目标自身的 matchMode 判断通道是否齐。
+  static bool textHasDomainRuleForMode(
+    String text,
+    DomainBlock t, {
+    required String kind,
+  }) {
+    final d = normalize(t.domain);
+    if (d.isEmpty) return false;
+    final exact = t.matchMode == DomainMatchMode.exact;
+    switch (kind) {
+      case 'dns':
+        final bareExact = _bareHex(dnsHexString(d, withRootNull: true));
+        final bareLoose = _bareHex(dnsHexString(d));
+        if (exact) return _hasDnsHexToken(text, bareExact);
+        // 完整 token，避免父域 hex 落在子域 hex 后缀里误判
+        return _hasDnsHexToken(text, bareLoose);
+      case 'http':
+        return textHasCompleteHttpRules(text, d, mode: t.matchMode);
+      case 'https':
+        if (exact) {
+          final bare = _bareHex(httpsSniExactHex(d));
+          return text.contains(bare) || text.contains('|$bare|');
+        }
+        return _hasHttpsHostname(text, d);
       default:
         return false;
     }
@@ -231,23 +418,39 @@ class DomainStringRules {
   static bool livePresent(Snapshot snap, DomainBlock t, {required String kind}) {
     if (!t.enabled) return false;
     final joined = snap.rules.map((r) => '${r.chain} ${r.target} ${r.raw}').join('\n');
-    if (kind == 'http') return textHasCompleteHttpRules(joined, t.domain);
-    return textHasDomainRule(joined, t.domain, kind: kind);
+    return textHasDomainRuleForMode(joined, t, kind: kind);
   }
 
   /// 持久化文件是否含该类规则。
   static bool persisted(Snapshot snap, DomainBlock t, {required String kind}) {
     if (!t.enabled) return false;
-    if (kind == 'http') return textHasCompleteHttpRules(snap.firewallUser, t.domain);
-    return textHasDomainRule(snap.firewallUser, t.domain, kind: kind);
+    return textHasDomainRuleForMode(snap.firewallUser, t, kind: kind);
   }
 
   /// 该域名相关 string 规则命中包合计。
-  static int hitPackets(Snapshot snap, DomainBlock t) {
+  static int hitPackets(Snapshot snap, DomainBlock t) =>
+      _matchingDropRules(snap, t).fold<int>(0, (s, e) => s + e.rule.packets);
+
+  /// 命中日志用：匹配规则摘要，如 `FORWARD#20 DNS · FORWARD#22 HTTPS`。
+  static String hitRuleSummary(Snapshot snap, DomainBlock t) {
+    final parts = <String>[];
+    for (final e in _matchingDropRules(snap, t)) {
+      parts.add('${e.rule.chain}#${e.rule.lineNumber} ${e.kind}');
+    }
+    return parts.join(' · ');
+  }
+
+  static List<({String kind, LiveRule rule})> _matchingDropRules(
+    Snapshot snap,
+    DomainBlock t,
+  ) {
     final d = normalize(t.domain);
-    if (d.isEmpty) return 0;
-    final hexBare = dnsHexString(d).replaceAll('|', '');
-    var sum = 0;
+    if (d.isEmpty) return const [];
+    final hexLooseBare = _bareHex(dnsHexString(d));
+    final hexExactBare = _bareHex(dnsHexString(d, withRootNull: true));
+    final sniExactBare = _bareHex(httpsSniExactHex(d));
+    final httpExactBare = _bareHex(httpExactHostHex(d));
+    final out = <({String kind, LiveRule rule})>[];
     for (final r in snap.rules) {
       if (r.target != 'DROP') continue;
       final raw = r.raw;
@@ -255,17 +458,24 @@ class DomainStringRules {
       final dnsHit = t.blockDns &&
           low.contains('udp') &&
           (low.contains('dpt:53') || low.contains('dport 53')) &&
-          (raw.contains(hexBare) || raw.contains(dnsHexString(d)));
+          (raw.contains(hexLooseBare) || raw.contains(hexExactBare));
       final httpHit = t.blockHttp &&
           (low.contains('dpt:80') || low.contains('dport 80')) &&
-          textHasHttpNeedle(raw, d);
+          (textHasHttpNeedle(raw, d) || raw.contains(httpExactBare));
       final httpsHit = t.blockHttps &&
           (low.contains('dpt:443') || low.contains('dport 443')) &&
-          RegExp('STRING match\\s+"?${RegExp.escape(d)}"?', caseSensitive: false)
-              .hasMatch(raw);
-      if (dnsHit || httpHit || httpsHit) sum += r.packets;
+          (raw.contains(sniExactBare) ||
+              RegExp('STRING match\\s+"?${RegExp.escape(d)}"?', caseSensitive: false)
+                  .hasMatch(raw));
+      if (dnsHit) {
+        out.add((kind: 'DNS', rule: r));
+      } else if (httpHit) {
+        out.add((kind: 'HTTP', rule: r));
+      } else if (httpsHit) {
+        out.add((kind: 'HTTPS', rule: r));
+      }
     }
-    return sum;
+    return out;
   }
 
   /// 任一已勾选通道在运行时缺失则视为未完全生效。

@@ -85,6 +85,27 @@ baidu.com
       expect(d.blockHttp, isFalse);
       expect(d.blockHttps, isTrue);
       expect(d.note, 'x');
+      expect(d.matchMode, DomainMatchMode.loose);
+    });
+
+    test('encode/decode preserves exact match mode', () {
+      final text = BlockListRules.encode(
+        const [],
+        domains: [
+          DomainBlock(
+            domain: 'gjfzpt.cn',
+            matchMode: DomainMatchMode.exact,
+            note: '反诈',
+          ),
+        ],
+      );
+      expect(
+        text.split('\n').any((l) => l.trim() == 'domain gjfzpt.cn dns http https exact 反诈'),
+        isTrue,
+      );
+      final parsed = BlockListRules.decode(text);
+      expect(parsed.domains.single.matchMode, DomainMatchMode.exact);
+      expect(parsed.domains.single.note, '反诈');
     });
   });
 }
