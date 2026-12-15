@@ -34,11 +34,11 @@ void main() {
       final cmds = DomainStringRules.buildBlockCommands(
         DomainBlock(domain: 'example.com', blockDns: true, blockHttp: true, blockHttps: false),
       );
-      // 先 purge 再 insert：解封命令会清掉全部通道，插入仅覆盖勾选通道
-      expect(cmds.where((c) => c.contains('-I ') && c.contains('--dport 53') && c.contains('hex-string')).length, 2);
-      // HTTP：apex Host + 子域 .domain 各一条
-      expect(cmds.where((c) => c.contains('-I ') && c.contains('--dport 80') && c.contains('Host: example.com')).length, 1);
-      expect(cmds.where((c) => c.contains('-I ') && c.contains('--dport 80') && c.contains('".example.com"')).length, 1);
+      // 先 purge 再 insert：每条 DROP 配 LOG（FORWARD/INPUT DNS → 4；HTTP 两针 → 各 2）
+      expect(cmds.where((c) => c.contains('-I ') && c.contains('--dport 53') && c.contains('hex-string')).length, 4);
+      expect(cmds.where((c) => c.contains('-I ') && c.contains('--dport 80') && c.contains('Host: example.com')).length, 2);
+      expect(cmds.where((c) => c.contains('-I ') && c.contains('--dport 80') && c.contains('".example.com"')).length, 2);
+      expect(cmds.where((c) => c.contains('-I ') && c.contains('-j LOG')).isNotEmpty, isTrue);
       expect(cmds.any((c) => c.contains('-I ') && c.contains('--dport 443')), isFalse);
       expect(cmds.any((c) => c.contains('-D ') && c.contains('--dport 443')), isTrue);
     });
@@ -110,6 +110,55 @@ iptables -I FORWARD 1 -p tcp --dport 443 -m string --string "ads.example.com" --
       expect(cleaned.contains('1.2.3.4'), isTrue);
       expect(cleaned.contains('ads.example.com'), isFalse);
       expect(cleaned.contains('--dport 53'), isFalse);
+    });
+
+    test('hitRuleCounters splits channels and only rising kinds matter for summary', () {
+      final hex = DomainStringRules.dnsHexString('ads.example.com');
+      final bare = hex.substring(1, hex.length - 1);
+      final snap = Snapshot(
+        host: 'r',
+        transport: Transport.ssh,
+        takenAt: DateTime(2026, 1, 1),
+        kernel: '',
+        model: '',
+        rules: [
+          LiveRule(
+            chain: 'FORWARD',
+            lineNumber: 1,
+            target: 'DROP',
+            source: '0.0.0.0/0',
+            destination: '0.0.0.0/0',
+            packets: 3,
+            bytes: 0,
+            raw:
+                'udp dpt:53 STRING match $bare',
+          ),
+          LiveRule(
+            chain: 'FORWARD',
+            lineNumber: 2,
+            target: 'DROP',
+            source: '0.0.0.0/0',
+            destination: '0.0.0.0/0',
+            packets: 9,
+            bytes: 0,
+            raw: 'tcp dpt:443 STRING match "ads.example.com"',
+          ),
+        ],
+        firewallUser: '',
+        arpTable: '',
+        interfaces: '',
+      );
+      final t = DomainBlock(
+        domain: 'ads.example.com',
+        blockDns: true,
+        blockHttp: true,
+        blockHttps: true,
+      );
+      final counters = DomainStringRules.hitRuleCounters(snap, t);
+      expect(counters.map((e) => e.rule).toList(), ['DNS', 'HTTPS']);
+      expect(counters.firstWhere((e) => e.rule == 'DNS').packets, 3);
+      expect(counters.firstWhere((e) => e.rule == 'HTTPS').packets, 9);
+      expect(DomainStringRules.hitRuleSummary(snap, t), 'DNS · HTTPS');
     });
   });
 }

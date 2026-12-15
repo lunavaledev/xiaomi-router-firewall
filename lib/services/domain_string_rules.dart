@@ -2,6 +2,7 @@
 library;
 
 import '../models/models.dart';
+import 'hit_packet_log.dart';
 
 /// DNS 标签 / HTTP Host / HTTPS SNI 的 string 匹配工具。
 class DomainStringRules {
@@ -115,6 +116,8 @@ class DomainStringRules {
   }
 
   /// 仅插入（不先 purge）。愈合补洞用，避免在路由上狂扫 iptables。
+  ///
+  /// 每条 DROP 配 LOG，便于命中日志拿到 SRC/DST。
   static List<String> buildInsertCommands(DomainBlock t) {
     if (!t.enabled) return const [];
     final domain = normalize(t.domain);
@@ -124,28 +127,30 @@ class DomainStringRules {
     if (t.blockDns) {
       // 精准 DNS：带根 null 的 QNAME。不用 --from/--to（小米 dropbear/旧 xt_string 常不支持，会导致规则插不进去）。
       final hex = dnsHexString(domain, withRootNull: exact);
-      cmds.add(
-        'iptables -I FORWARD 1 -p udp --dport 53 '
-        '-m string --hex-string "$hex" --algo bm --to 65535 --icase -j DROP',
-      );
-      cmds.add(
-        'iptables -I INPUT 1 -p udp --dport 53 '
-        '-m string --hex-string "$hex" --algo bm --to 65535 --icase -j DROP',
-      );
+      final dnsMatch =
+          '-p udp --dport 53 -m string --hex-string "$hex" --algo bm --to 65535 --icase';
+      cmds.addAll(iptablesInsertDropWithLog(chain: 'FORWARD', match: dnsMatch));
+      cmds.addAll(iptablesInsertDropWithLog(chain: 'INPUT', match: dnsMatch));
     }
     if (t.blockHttp) {
       if (exact) {
         final hex = httpExactHostHex(domain);
-        cmds.add(
-          'iptables -I FORWARD 1 -p tcp --dport 80 '
-          '-m string --hex-string "$hex" --algo bm --icase -j DROP',
+        cmds.addAll(
+          iptablesInsertDropWithLog(
+            chain: 'FORWARD',
+            match:
+                '-p tcp --dport 80 -m string --hex-string "$hex" --algo bm --icase',
+          ),
         );
       } else {
         for (final needle in httpMatchStrings(domain)) {
           final host = shellQuote(needle);
-          cmds.add(
-            'iptables -I FORWARD 1 -p tcp --dport 80 '
-            '-m string --string "$host" --algo bm --icase -j DROP',
+          cmds.addAll(
+            iptablesInsertDropWithLog(
+              chain: 'FORWARD',
+              match:
+                  '-p tcp --dport 80 -m string --string "$host" --algo bm --icase',
+            ),
           );
         }
       }
@@ -153,15 +158,21 @@ class DomainStringRules {
     if (t.blockHttps) {
       if (exact) {
         final hex = httpsSniExactHex(domain);
-        cmds.add(
-          'iptables -I FORWARD 1 -p tcp --dport 443 '
-          '-m string --hex-string "$hex" --algo bm --to 512 -j DROP',
+        cmds.addAll(
+          iptablesInsertDropWithLog(
+            chain: 'FORWARD',
+            match:
+                '-p tcp --dport 443 -m string --hex-string "$hex" --algo bm --to 512',
+          ),
         );
       } else {
         final sni = shellQuote(domain);
-        cmds.add(
-          'iptables -I FORWARD 1 -p tcp --dport 443 '
-          '-m string --string "$sni" --algo bm --to 512 -j DROP',
+        cmds.addAll(
+          iptablesInsertDropWithLog(
+            chain: 'FORWARD',
+            match:
+                '-p tcp --dport 443 -m string --string "$sni" --algo bm --to 512',
+          ),
         );
       }
     }
@@ -239,11 +250,15 @@ class DomainStringRules {
     return cmds;
   }
 
+  /// [spec] 为完整 `-j DROP` 规格；同时清对应 LOG。
   static String _purgeExact(String chain, String spec) {
+    final drop = spec.trim();
+    final match = drop.replaceFirst(RegExp(r'\s+-j\s+DROP\s*$'), '');
     // 3 次足够清掉常见重复插入；过长循环会让「改匹配方式」感觉卡死
     return 'for _ in 1 2 3; do '
-        'iptables -D $chain $spec 2>/dev/null || break; '
-        'done; true';
+        'iptables -D $chain $drop 2>/dev/null || true; '
+        'done; '
+        '${iptablesPurgeLog(chain: chain, match: match)}';
   }
 
   /// 写入 /etc/firewall.user 的持久化行（不含块头尾）。
@@ -252,51 +267,8 @@ class DomainStringRules {
     final lines = <String>[];
     final note = t.note.trim().isEmpty ? '' : '  # ${t.note.trim()}';
     lines.add('# --- domain $domain ${t.matchMode.key}$note');
-    final exact = t.matchMode == DomainMatchMode.exact;
-
-    if (t.blockDns) {
-      final hex = dnsHexString(domain, withRootNull: exact);
-      lines.add(
-        'iptables -I FORWARD 1 -p udp --dport 53 '
-        '-m string --hex-string "$hex" --algo bm --to 65535 --icase -j DROP',
-      );
-      lines.add(
-        'iptables -I INPUT 1 -p udp --dport 53 '
-        '-m string --hex-string "$hex" --algo bm --to 65535 --icase -j DROP',
-      );
-    }
-    if (t.blockHttp) {
-      if (exact) {
-        final hex = httpExactHostHex(domain);
-        lines.add(
-          'iptables -I FORWARD 1 -p tcp --dport 80 '
-          '-m string --hex-string "$hex" --algo bm --icase -j DROP',
-        );
-      } else {
-        for (final needle in httpMatchStrings(domain)) {
-          final host = shellQuote(needle);
-          lines.add(
-            'iptables -I FORWARD 1 -p tcp --dport 80 '
-            '-m string --string "$host" --algo bm --icase -j DROP',
-          );
-        }
-      }
-    }
-    if (t.blockHttps) {
-      if (exact) {
-        final hex = httpsSniExactHex(domain);
-        lines.add(
-          'iptables -I FORWARD 1 -p tcp --dport 443 '
-          '-m string --hex-string "$hex" --algo bm --to 512 -j DROP',
-        );
-      } else {
-        final sni = shellQuote(domain);
-        lines.add(
-          'iptables -I FORWARD 1 -p tcp --dport 443 '
-          '-m string --string "$sni" --algo bm --to 512 -j DROP',
-        );
-      }
-    }
+    // 与运行时插入一致：DROP + LOG
+    lines.addAll(buildInsertCommands(t));
     return lines;
   }
 
@@ -431,19 +403,47 @@ class DomainStringRules {
   static int hitPackets(Snapshot snap, DomainBlock t) =>
       _matchingDropRules(snap, t).fold<int>(0, (s, e) => s + e.rule.packets);
 
-  /// 命中日志用：匹配规则摘要，如 `FORWARD#20 DNS · FORWARD#22 HTTPS`。
-  static String hitRuleSummary(Snapshot snap, DomainBlock t) {
-    final parts = <String>[];
+  /// 命中日志用：按通道汇总当前包数（DNS / HTTP / HTTPS 分开）。
+  ///
+  /// 返回 `(key, rule, packets)`；[key] 形如 `domain|DNS`。
+  static List<({String key, String rule, int packets})> hitRuleCounters(
+    Snapshot snap,
+    DomainBlock t,
+  ) {
+    final d = normalize(t.domain);
+    if (d.isEmpty) return const [];
+    final byKind = <String, int>{};
     for (final e in _matchingDropRules(snap, t)) {
-      parts.add('${e.rule.chain}#${e.rule.lineNumber} ${e.kind}');
+      byKind[e.kind] = (byKind[e.kind] ?? 0) + e.rule.packets;
     }
-    return parts.join(' · ');
+    return [
+      for (final kind in const ['DNS', 'HTTP', 'HTTPS'])
+        if (byKind.containsKey(kind))
+          (key: '$d|$kind', rule: kind, packets: byKind[kind]!),
+    ];
   }
+
+  /// 匹配通道人话摘要（当前存在的规则，非本轮差分），如 `DNS · HTTPS`。
+  static String hitRuleSummary(Snapshot snap, DomainBlock t) =>
+      hitRuleCounters(snap, t).map((e) => e.rule).join(' · ');
 
   static List<({String kind, LiveRule rule})> _matchingDropRules(
     Snapshot snap,
     DomainBlock t,
-  ) {
+  ) =>
+      _matchingRules(snap, t, target: 'DROP');
+
+  static List<({String kind, LiveRule rule})> _matchingLogRules(
+    Snapshot snap,
+    DomainBlock t,
+  ) =>
+      _matchingRules(snap, t, target: 'LOG');
+
+  static List<({String kind, LiveRule rule})> _matchingRules(
+    Snapshot snap,
+    DomainBlock t, {
+    required String target,
+  }) {
     final d = normalize(t.domain);
     if (d.isEmpty) return const [];
     final hexLooseBare = _bareHex(dnsHexString(d));
@@ -452,7 +452,7 @@ class DomainStringRules {
     final httpExactBare = _bareHex(httpExactHostHex(d));
     final out = <({String kind, LiveRule rule})>[];
     for (final r in snap.rules) {
-      if (r.target != 'DROP') continue;
+      if (r.target != target) continue;
       final raw = r.raw;
       final low = raw.toLowerCase();
       final dnsHit = t.blockDns &&
@@ -476,6 +476,19 @@ class DomainStringRules {
       }
     }
     return out;
+  }
+
+  /// 已勾选通道是否都有对应的命中 LOG（用于 SRC/DST 日志）。
+  static bool hitLogLive(Snapshot snap, DomainBlock t) {
+    if (!t.enabled) return false;
+    final kinds = <String>{
+      if (t.blockDns) 'DNS',
+      if (t.blockHttp) 'HTTP',
+      if (t.blockHttps) 'HTTPS',
+    };
+    if (kinds.isEmpty) return false;
+    final have = _matchingLogRules(snap, t).map((e) => e.kind).toSet();
+    return kinds.every(have.contains);
   }
 
   /// 任一已勾选通道在运行时缺失则视为未完全生效。

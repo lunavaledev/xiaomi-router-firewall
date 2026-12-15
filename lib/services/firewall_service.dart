@@ -19,6 +19,7 @@ library;
 import '../models/models.dart';
 import '../core/remote_session.dart';
 import 'domain_string_rules.dart';
+import 'hit_packet_log.dart';
 import 'iptables_rule_edit.dart';
 
 class FirewallService {
@@ -47,6 +48,8 @@ class FirewallService {
 
     final parsed = parseIptables(parts['RULES'] ?? '');
 
+    final hitLogText = parts['HITLOG'] ?? '';
+
     if (light) {
       return Snapshot(
         host: '',
@@ -65,6 +68,7 @@ class FirewallService {
         wanIp: wan?.ip ?? '',
         wanRxBytes: wan?.rxBytes ?? 0,
         wanTxBytes: wan?.txBytes ?? 0,
+        hitLogText: hitLogText,
       );
     }
 
@@ -85,14 +89,22 @@ class FirewallService {
       wanIp: wan?.ip ?? '',
       wanRxBytes: wan?.rxBytes ?? 0,
       wanTxBytes: wan?.txBytes ?? 0,
+      hitLogText: hitLogText,
     );
   }
 
-  /// 轻量刷新：规则计数 + uptime + WAN 字节计数。
+  /// 拉取带 XRF: 前缀的内核命中日志（logread 优先，否则 dmesg）。
+  static String hitPacketLogCmd() =>
+      'echo __WB_HITLOG__; '
+      "(logread 2>/dev/null || dmesg 2>/dev/null) | "
+      "grep -F '$kHitLogPrefix' | tail -n 120; ";
+
+  /// 轻量刷新：规则计数 + uptime + WAN 字节计数 + 命中 LOG。
   String _lightSnapshotCmd() =>
       'echo __WB_UPTIME__; cat /proc/uptime 2>/dev/null; '
       'echo __WB_WAN__; ip route get 1.1.1.1 2>/dev/null; echo ---NETDEV---; cat /proc/net/dev 2>/dev/null; '
       'echo __WB_RULES__; iptables -L -n -v -x --line-numbers 2>/dev/null; '
+      '${hitPacketLogCmd()}'
       'echo __WB_END__';
 
   String _fullSnapshotCmd() =>
@@ -110,6 +122,7 @@ class FirewallService {
       'echo __WB_ARP__; ip neigh 2>/dev/null || cat /proc/net/arp 2>/dev/null; '
       'echo __WB_IFACE__; ip -4 addr 2>/dev/null | grep -E "inet |^[0-9]+:" || ifconfig 2>/dev/null; '
       'echo __WB_WAN__; ip route get 1.1.1.1 2>/dev/null; echo ---NETDEV---; cat /proc/net/dev 2>/dev/null; '
+      '${hitPacketLogCmd()}'
       'echo __WB_END__';
 
   /// 从默认路由 + `/proc/net/dev` 解析 WAN 口累计收发字节与源 IP。
@@ -475,18 +488,20 @@ class FirewallService {
   // ---------------------------------------------------------------- 生成命令
 
   /// 单目标的封禁命令序列（幂等：先删除同义规则再插入首条）。
+  ///
+  /// 每条 DROP 前插 LOG（前缀 [kHitLogPrefix]），便于命中日志解析 SRC/DST。
   List<String> buildBlockCommands(BlockTarget t) {
     final cmds = <String>[];
     final ip = t.ip;
-    // 1) 清理同 IP 的既有 DROP 规则，避免重复堆积
+    // 1) 清理同 IP 的既有 DROP/LOG，避免重复堆积
     cmds.add(_purgeIpDrops('FORWARD', ip));
     cmds.add(_purgeIpDrops('INPUT', ip));
-    // 2) 双向 FORWARD DROP
-    cmds.add('iptables -I FORWARD 1 -s $ip -j DROP');
-    cmds.add('iptables -I FORWARD 1 -d $ip -j DROP');
+    // 2) 双向 FORWARD：先 DROP 再 LOG 插到链首 → 实际顺序 LOG → DROP
+    cmds.addAll(iptablesInsertDropWithLog(chain: 'FORWARD', match: '-s $ip'));
+    cmds.addAll(iptablesInsertDropWithLog(chain: 'FORWARD', match: '-d $ip'));
     // 3) 可选 INPUT
     if (t.blockInput) {
-      cmds.add('iptables -I INPUT 1 -s $ip -j DROP');
+      cmds.addAll(iptablesInsertDropWithLog(chain: 'INPUT', match: '-s $ip'));
     }
     // 4) 可选 MAC 链路层隔离
     if (t.mac.trim().isNotEmpty) {
@@ -515,7 +530,7 @@ class FirewallService {
     return cmds;
   }
 
-  /// 彻底清除链中与该 IP 相关的 DROP（按行号扫 + 精确 -D，含 /32）。
+  /// 彻底清除链中与该 IP 相关的 DROP/LOG（按行号扫 + 精确 -D，含 /32）。
   ///
   /// 旧实现只删 `-s IP -j DROP` 精确形态，遗漏带 /32、多余匹配项或插入位置不同的规则，
   /// 随后 firewall reload 又会把 firewall.user 残留行加回来。
@@ -524,7 +539,7 @@ class FirewallService {
     // awk 必须用单引号，否则 shell 会吞掉 \$1。
     return 'i=0; while [ \$i -lt 40 ]; do '
         'n=\$(iptables -L $chain -n --line-numbers 2>/dev/null | '
-        'grep -E "^[0-9]+[[:space:]]+DROP[[:space:]]" | '
+        'grep -E "^[0-9]+[[:space:]]+(DROP|LOG)[[:space:]]" | '
         'grep -E "(^|[[:space:]])$ip(/32)?([[:space:]]|\$)" | '
         "head -1 | awk '{print \$1}'); "
         '[ -z "\$n" ] && break; '
@@ -534,7 +549,12 @@ class FirewallService {
         'iptables -D $chain -s $ip -j DROP 2>/dev/null || '
         'iptables -D $chain -s $ip/32 -j DROP 2>/dev/null || '
         'iptables -D $chain -d $ip -j DROP 2>/dev/null || '
-        'iptables -D $chain -d $ip/32 -j DROP 2>/dev/null || break; '
+        'iptables -D $chain -d $ip/32 -j DROP 2>/dev/null || '
+        'iptables -D $chain -s $ip -j LOG --log-prefix "$kHitLogPrefix" 2>/dev/null || '
+        'iptables -D $chain -d $ip -j LOG --log-prefix "$kHitLogPrefix" 2>/dev/null || '
+        'iptables -D $chain -s $ip -m limit --limit 2/sec --limit-burst 5 -j LOG --log-prefix "$kHitLogPrefix" 2>/dev/null || '
+        'iptables -D $chain -d $ip -m limit --limit 2/sec --limit-burst 5 -j LOG --log-prefix "$kHitLogPrefix" 2>/dev/null || '
+        'break; '
         'done; true';
   }
 
@@ -577,10 +597,14 @@ class FirewallService {
       final note = t.note.trim().isEmpty ? '' : '  # ${t.note.trim()}';
       b.writeln('');
       b.writeln('# --- ${t.ip}$note');
-      b.writeln('iptables -I FORWARD 1 -s ${t.ip} -j DROP');
-      b.writeln('iptables -I FORWARD 1 -d ${t.ip} -j DROP');
-      if (t.blockInput) {
-        b.writeln('iptables -I INPUT 1 -s ${t.ip} -j DROP');
+      // 先 DROP 再 LOG 插链首 → 生效顺序 LOG → DROP
+      for (final line in [
+        ...iptablesInsertDropWithLog(chain: 'FORWARD', match: '-s ${t.ip}'),
+        ...iptablesInsertDropWithLog(chain: 'FORWARD', match: '-d ${t.ip}'),
+        if (t.blockInput)
+          ...iptablesInsertDropWithLog(chain: 'INPUT', match: '-s ${t.ip}'),
+      ]) {
+        b.writeln(line);
       }
       if (t.mac.trim().isNotEmpty) {
         final mac = t.mac.trim().toLowerCase();
@@ -1721,9 +1745,20 @@ class FirewallService {
     );
   }
 
+  /// 现网是否缺 DROP 或命中 LOG（需重打）。
+  static bool _ipNeedsHeal(Snapshot snap, BlockTarget t) =>
+      t.enabled &&
+      (!snap.forwardBlocked(t.ip) || !snap.forwardHitLogPresent(t.ip));
+
+  static bool _domainNeedsHeal(Snapshot snap, DomainBlock t) =>
+      t.enabled &&
+      (!DomainStringRules.fullyLive(snap, t) ||
+          !DomainStringRules.hitLogLive(snap, t));
+
   /// 一键愈合专用：只补「缺失」的现网规则 + 写持久化，**不** firewall reload。
   ///
-  /// - 现网补洞只用 `-I` 插入，不做重量级 purge（避免路由 CPU 打满 / SSH 被掐）
+  /// - 含：缺 DROP，或已有 DROP 但缺命中 LOG（旧规则升级）
+  /// - 现网补洞用 purge+插入（[buildBlockCommands]），保证 LOG 在 DROP 前
   /// - 持久化用分块 printf 写文件（避免单条命令过长撑爆 dropbear）
   Future<OperationReport> healGaps(
     List<BlockTarget> targets, {
@@ -1731,23 +1766,17 @@ class FirewallService {
     required Snapshot snap,
   }) async {
     final steps = <CommandResult>[];
-    var missingIps =
-        targets.where((t) => t.enabled && !snap.forwardBlocked(t.ip)).toList();
-    var missingDomains = domains
-        .where((t) => t.enabled && !DomainStringRules.fullyLive(snap, t))
-        .toList();
+    var missingIps = targets.where((t) => _ipNeedsHeal(snap, t)).toList();
+    var missingDomains =
+        domains.where((t) => _domainNeedsHeal(snap, t)).toList();
 
-    // 先写持久化（按当前 matchMode 重写受管块），再补现网
+    // 先写持久化（含 LOG 行），再补现网
     final persist = await syncPersistence(targets, domains: domains);
     steps.addAll(persist.steps);
 
     Future<void> patchRuntime(List<BlockTarget> ips, List<DomainBlock> doms) async {
       final runtimeCmds = <String>[
-        for (final t in ips) ...[
-          'iptables -I FORWARD 1 -s ${t.ip} -j DROP',
-          'iptables -I FORWARD 1 -d ${t.ip} -j DROP',
-          if (t.blockInput) 'iptables -I INPUT 1 -s ${t.ip} -j DROP',
-        ],
+        for (final t in ips) ...buildBlockCommands(t),
         // purge 旧模式 + 按当前模式插入，避免精准/含子域残留导致检测永远对不齐
         for (final d in doms) ...DomainStringRules.buildBlockCommands(d),
       ];
@@ -1764,21 +1793,16 @@ class FirewallService {
 
     var after = await snapshot();
     // 仍缺则再补一轮（只打仍缺失的）
-    missingIps =
-        targets.where((t) => t.enabled && !after.forwardBlocked(t.ip)).toList();
-    missingDomains = domains
-        .where((t) => t.enabled && !DomainStringRules.fullyLive(after, t))
-        .toList();
+    missingIps = targets.where((t) => _ipNeedsHeal(after, t)).toList();
+    missingDomains = domains.where((t) => _domainNeedsHeal(after, t)).toList();
     if (missingIps.isNotEmpty || missingDomains.isNotEmpty) {
       await patchRuntime(missingIps, missingDomains);
       after = await snapshot();
     }
 
     final stillLiveNames = [
-      ...targets.where((t) => t.enabled && !after.forwardBlocked(t.ip)).map((t) => t.ip),
-      ...domains
-          .where((t) => t.enabled && !DomainStringRules.fullyLive(after, t))
-          .map((t) => t.domain),
+      ...targets.where((t) => _ipNeedsHeal(after, t)).map((t) => t.ip),
+      ...domains.where((t) => _domainNeedsHeal(after, t)).map((t) => t.domain),
     ];
     final stillPersistNames = [
       ...targets.where((t) => t.enabled && !after.persisted(t.ip)).map((t) => t.ip),
@@ -1792,8 +1816,8 @@ class FirewallService {
       ok: ok,
       steps: steps,
       message: ok
-          ? '已补齐缺失规则并写入 $firewallUserPath。'
-          : '愈合未完全对齐：生效缺 [${stillLiveNames.join(", ")}]；'
+          ? '已补齐缺失规则/命中 LOG 并写入 $firewallUserPath。'
+          : '愈合未完全对齐：生效或缺 LOG [${stillLiveNames.join(", ")}]；'
               '持久化缺 [${stillPersistNames.join(", ")}]',
       snapshot: after,
     );

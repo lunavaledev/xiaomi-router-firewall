@@ -252,6 +252,7 @@ class Snapshot {
     this.wanIp = '',
     this.wanRxBytes = 0,
     this.wanTxBytes = 0,
+    this.hitLogText = '',
   });
 
   final String host;
@@ -285,6 +286,9 @@ class Snapshot {
   /// WAN 口累计发送字节（上行）。
   final int wanTxBytes;
 
+  /// 本轮拉取的 `XRF:` 内核命中日志原文（logread/dmesg）。
+  final String hitLogText;
+
   Snapshot copyWith({
     String? host,
     Transport? transport,
@@ -302,6 +306,7 @@ class Snapshot {
     String? wanIp,
     int? wanRxBytes,
     int? wanTxBytes,
+    String? hitLogText,
   }) =>
       Snapshot(
         host: host ?? this.host,
@@ -320,12 +325,19 @@ class Snapshot {
         wanIp: wanIp ?? this.wanIp,
         wanRxBytes: wanRxBytes ?? this.wanRxBytes,
         wanTxBytes: wanTxBytes ?? this.wanTxBytes,
+        hitLogText: hitLogText ?? this.hitLogText,
       );
 
   /// 该 IP 是否已在 FORWARD 链被 DROP（源或目的任一方向命中即视为已封禁）。
   bool forwardBlocked(String ip) => rules.any((r) =>
       r.chain == 'FORWARD' &&
       r.target == 'DROP' &&
+      (_matchIp(r.source, ip) || _matchIp(r.destination, ip)));
+
+  /// 是否已有命中 LOG（供 SRC/DST 日志）；源或目的任一方向即可。
+  bool forwardHitLogPresent(String ip) => rules.any((r) =>
+      r.chain == 'FORWARD' &&
+      r.target == 'LOG' &&
       (_matchIp(r.source, ip) || _matchIp(r.destination, ip)));
 
   bool inputBlocked(String ip) =>
@@ -339,19 +351,44 @@ class Snapshot {
           (_matchIp(r.source, ip) || _matchIp(r.destination, ip)))
       .fold<int>(0, (s, r) => s + r.packets);
 
-  /// 命中日志用：匹配该 IP 的 FORWARD DROP 规则摘要，如 `FORWARD#12 -s · FORWARD#13 -d`。
-  String hitRuleSummary(String ip) {
-    final parts = <String>[];
+  /// 命中日志用：该 IP 各方向 FORWARD DROP 的当前包数（源 / 目的分开）。
+  ///
+  /// 返回 `(key, rule, packets)`；[key] 形如 `ip|src` / `ip|dst` / `ip|both`。
+  List<({String key, String rule, int packets})> hitRuleCounters(String ip) {
+    var srcPkts = 0;
+    var dstPkts = 0;
+    var bothPkts = 0;
+    var hasSrc = false;
+    var hasDst = false;
+    var hasBoth = false;
     for (final r in rules) {
       if (r.chain != 'FORWARD' || r.target != 'DROP') continue;
       final asSrc = _matchIp(r.source, ip);
       final asDst = _matchIp(r.destination, ip);
       if (!asSrc && !asDst) continue;
-      final dir = asSrc && asDst ? '-s/-d' : (asSrc ? '-s' : '-d');
-      parts.add('${r.chain}#${r.lineNumber} $dir');
+      if (asSrc && asDst) {
+        hasBoth = true;
+        bothPkts += r.packets;
+      } else if (asSrc) {
+        hasSrc = true;
+        srcPkts += r.packets;
+      } else {
+        hasDst = true;
+        dstPkts += r.packets;
+      }
     }
-    return parts.join(' · ');
+    final out = <({String key, String rule, int packets})>[];
+    if (hasSrc) out.add((key: '$ip|src', rule: '源', packets: srcPkts));
+    if (hasDst) out.add((key: '$ip|dst', rule: '目的', packets: dstPkts));
+    if (hasBoth) {
+      out.add((key: '$ip|both', rule: '源+目的', packets: bothPkts));
+    }
+    return out;
   }
+
+  /// 匹配方向人话摘要（当前存在的规则，非本轮差分），如 `源 · 目的`。
+  String hitRuleSummary(String ip) =>
+      hitRuleCounters(ip).map((e) => e.rule).join(' · ');
 
   /// 是否已写入持久化文件中「实际生效的规则行」（忽略注释行）。
   bool persisted(String ip) => firewallUser

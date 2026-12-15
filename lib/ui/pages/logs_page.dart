@@ -361,7 +361,7 @@ class _HitLogPane extends StatelessWidget {
       return const EmptyState(
         icon: Icons.notifications_none_outlined,
         title: '暂无命中记录',
-        hint: '启用封禁目标后，命中增量会写入本机日志。',
+        hint: '启用并重新应用/愈合封禁后，命中会记录来源/目的 IP。',
       );
     }
     return _HitLogList(entries: entries);
@@ -387,44 +387,64 @@ class _HitLogList extends StatelessWidget {
     return SingleChildScrollView(
       child: StretchWidth(
         builder: (context, avail) {
-          // 时间≈150 + 目标≈160 + 规则≈220 + 新增≈70 + 累计≈80 + 边距≈80；备注吃剩余。
+          // 时间≈100 + 目标≈130 + 来源≈130 + 目的≈130 + 规则≈56 + 新增≈64 + 边距≈80；备注吃剩余。
           final noteWidth =
-              flexColumnWidth(avail, reserved: 760, min: 100, max: 1200);
+              flexColumnWidth(avail, reserved: 690, min: 80, max: 1200);
           return DataTable(
             headingRowHeight: 28,
             dataRowMinHeight: 28,
             dataRowMaxHeight: 30,
             horizontalMargin: 8,
-            columnSpacing: 22,
+            columnSpacing: 18,
             columns: const [
               DataColumn(label: Text('时间')),
               DataColumn(label: Text('目标')),
+              DataColumn(label: Text('来源 IP')),
+              DataColumn(label: Text('目的 IP')),
               DataColumn(label: Text('规则')),
               DataColumn(label: Text('备注')),
               DataColumn(label: Text('新增'), numeric: true),
-              DataColumn(label: Text('累计'), numeric: true),
             ],
             rows: [
               for (final e in entries)
                 DataRow(
                   cells: [
                     DataCell(Text(
-                      formatYmdHms(e.at),
+                      formatHitLogTime(e.at),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 12,
                         color: muted,
                         fontFamily: 'Menlo',
                       ),
                     )),
-                    DataCell(SelectableText(e.target, style: _mono)),
+                    DataCell(SelectableText(
+                      e.target,
+                      maxLines: 1,
+                      style: _mono,
+                    )),
+                    DataCell(SelectableText(
+                      e.srcIp.trim().isEmpty ? '—' : e.srcIp,
+                      maxLines: 1,
+                      style: _mono.copyWith(
+                        color: e.srcIp.trim().isEmpty ? muted : null,
+                      ),
+                    )),
+                    DataCell(SelectableText(
+                      e.dstIp.trim().isEmpty ? '—' : e.dstIp,
+                      maxLines: 1,
+                      style: _mono.copyWith(
+                        color: e.dstIp.trim().isEmpty ? muted : null,
+                      ),
+                    )),
                     DataCell(Text(
-                      e.rule.trim().isEmpty ? '—' : e.rule.trim(),
+                      e.ruleLabel.isEmpty ? '—' : e.ruleLabel,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 12,
-                        fontFamily: 'Menlo',
-                        color: e.rule.trim().isEmpty ? muted : null,
+                        color: e.ruleLabel.isEmpty ? muted : null,
                       ),
                     )),
                     DataCell(SizedBox(
@@ -441,20 +461,13 @@ class _HitLogList extends StatelessWidget {
                     )),
                     DataCell(Text(
                       '+${e.delta}',
+                      maxLines: 1,
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w700,
                         color: danger,
                         fontFamily: 'Menlo',
                         fontFamilyFallback: const ['Consolas', 'Courier New'],
-                      ),
-                    )),
-                    DataCell(Text(
-                      '${e.total}',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: muted,
-                        fontFamily: 'Menlo',
                       ),
                     )),
                   ],

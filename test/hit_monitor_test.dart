@@ -4,71 +4,222 @@ import 'package:xiaomi_router_firewall/services/hit_monitor.dart';
 void main() {
   test('首次 observe 只建基线不告警', () {
     final m = HitMonitor();
-    expect(m.observe({'1.1.1.1': 10}).hits, isEmpty);
+    expect(m.observe({'1.1.1.1|src': 10}).hits, isEmpty);
     expect(m.primed, isTrue);
   });
 
-  test('计数增加产生增量并计算 delta', () {
-    var now = DateTime(2026, 1, 1, 12, 0, 0);
-    final m = HitMonitor(clock: () => now);
-    m.observe({'1.1.1.1': 10, '2.2.2.2': 0});
+  test('按规则维度差分：仅 src 上涨只产出源', () {
+    final m = HitMonitor();
+    m.observeSamples([
+      const HitRuleSample(
+        key: '1.1.1.1|src',
+        target: '1.1.1.1',
+        rule: '源',
+        packets: 10,
+      ),
+      const HitRuleSample(
+        key: '1.1.1.1|dst',
+        target: '1.1.1.1',
+        rule: '目的',
+        packets: 5,
+      ),
+    ]);
 
-    final r = m.observe({
-      '1.1.1.1': 15,
-      '2.2.2.2': 3,
-    }, notes: {
-      '2.2.2.2': '可疑设备',
-    }, rules: {
-      '1.1.1.1': 'FORWARD#3 -s · FORWARD#4 -d',
-      '2.2.2.2': 'FORWARD#9 -s',
-    });
+    final r = m.observeSamples([
+      const HitRuleSample(
+        key: '1.1.1.1|src',
+        target: '1.1.1.1',
+        rule: '源',
+        packets: 15,
+        note: '设备A',
+      ),
+      const HitRuleSample(
+        key: '1.1.1.1|dst',
+        target: '1.1.1.1',
+        rule: '目的',
+        packets: 5,
+      ),
+    ]);
 
-    expect(r.hits, hasLength(2));
-    expect(r.alerts, hasLength(2));
-    expect(r.hits[0].ip, '1.1.1.1');
-    expect(r.hits[0].delta, 5);
-    expect(r.hits[0].total, 15);
-    expect(r.hits[0].rule, 'FORWARD#3 -s · FORWARD#4 -d');
-    expect(r.hits[1].ip, '2.2.2.2');
-    expect(r.hits[1].delta, 3);
-    expect(r.hits[1].body, contains('可疑设备'));
-    expect(r.hits[1].body, contains('FORWARD#9'));
+    expect(r.hits, hasLength(1));
+    expect(r.hits.single.ip, '1.1.1.1');
+    expect(r.hits.single.rule, '源');
+    expect(r.hits.single.delta, 5);
+    expect(r.hits.single.total, 15);
+    expect(r.hits.single.note, '设备A');
+    expect(r.alerts, hasLength(1));
+    expect(r.alerts.single.rule, '源');
   });
 
-  test('同 IP 在节流窗口内仍记 hits，alerts 只告警一次', () {
+  test('同目标多规则同时上涨：日志两条，通知合并一条', () {
+    final m = HitMonitor();
+    m.observeSamples([
+      const HitRuleSample(
+        key: '1.1.1.1|src',
+        target: '1.1.1.1',
+        rule: '源',
+        packets: 1,
+      ),
+      const HitRuleSample(
+        key: '1.1.1.1|dst',
+        target: '1.1.1.1',
+        rule: '目的',
+        packets: 1,
+      ),
+    ]);
+
+    final r = m.observeSamples([
+      const HitRuleSample(
+        key: '1.1.1.1|src',
+        target: '1.1.1.1',
+        rule: '源',
+        packets: 3,
+      ),
+      const HitRuleSample(
+        key: '1.1.1.1|dst',
+        target: '1.1.1.1',
+        rule: '目的',
+        packets: 4,
+      ),
+    ]);
+
+    expect(r.hits, hasLength(2));
+    expect(r.hits.map((e) => e.rule).toList(), ['源', '目的']);
+    expect(r.alerts, hasLength(1));
+    expect(r.alerts.single.delta, 5); // 2 + 3
+    expect(r.alerts.single.rule, '源 · 目的');
+  });
+
+  test('域名仅 HTTPS 上涨只记 HTTPS', () {
+    final m = HitMonitor();
+    m.observeSamples([
+      const HitRuleSample(
+        key: 'evil.com|DNS',
+        target: 'evil.com',
+        rule: 'DNS',
+        packets: 2,
+      ),
+      const HitRuleSample(
+        key: 'evil.com|HTTPS',
+        target: 'evil.com',
+        rule: 'HTTPS',
+        packets: 0,
+      ),
+    ]);
+
+    final r = m.observeSamples([
+      const HitRuleSample(
+        key: 'evil.com|DNS',
+        target: 'evil.com',
+        rule: 'DNS',
+        packets: 2,
+      ),
+      const HitRuleSample(
+        key: 'evil.com|HTTPS',
+        target: 'evil.com',
+        rule: 'HTTPS',
+        packets: 7,
+      ),
+    ]);
+
+    expect(r.hits, hasLength(1));
+    expect(r.hits.single.rule, 'HTTPS');
+    expect(r.hits.single.delta, 7);
+  });
+
+  test('同目标在节流窗口内仍记 hits，alerts 只告警一次', () {
     var now = DateTime(2026, 1, 1, 12, 0, 0);
     final m = HitMonitor(
       throttle: const Duration(seconds: 30),
       clock: () => now,
     );
-    m.observe({'1.1.1.1': 1});
+    m.observeSamples([
+      const HitRuleSample(
+        key: '1.1.1.1|src',
+        target: '1.1.1.1',
+        rule: '源',
+        packets: 1,
+      ),
+    ]);
 
-    expect(m.observe({'1.1.1.1': 2}).alerts, hasLength(1));
+    expect(
+      m
+          .observeSamples([
+            const HitRuleSample(
+              key: '1.1.1.1|src',
+              target: '1.1.1.1',
+              rule: '源',
+              packets: 2,
+            ),
+          ])
+          .alerts,
+      hasLength(1),
+    );
+
     now = now.add(const Duration(seconds: 10));
-    final mid = m.observe({'1.1.1.1': 5});
+    final mid = m.observeSamples([
+      const HitRuleSample(
+        key: '1.1.1.1|dst',
+        target: '1.1.1.1',
+        rule: '目的',
+        packets: 5,
+      ),
+      const HitRuleSample(
+        key: '1.1.1.1|src',
+        target: '1.1.1.1',
+        rule: '源',
+        packets: 2,
+      ),
+    ]);
     expect(mid.hits, hasLength(1));
-    expect(mid.hits.first.delta, 3);
-    expect(mid.alerts, isEmpty); // 仍在 30s 内
+    expect(mid.hits.single.rule, '目的');
+    expect(mid.alerts, isEmpty); // 同目标仍在 30s 内
+
     now = now.add(const Duration(seconds: 25));
-    final again = m.observe({'1.1.1.1': 8});
+    final again = m.observeSamples([
+      const HitRuleSample(
+        key: '1.1.1.1|src',
+        target: '1.1.1.1',
+        rule: '源',
+        packets: 8,
+      ),
+      const HitRuleSample(
+        key: '1.1.1.1|dst',
+        target: '1.1.1.1',
+        rule: '目的',
+        packets: 5,
+      ),
+    ]);
     expect(again.hits, hasLength(1));
     expect(again.alerts, hasLength(1));
-    expect(again.alerts.first.delta, 3);
+    expect(again.alerts.first.delta, 6);
   });
 
   test('计数清零或下降不告警，只更新基线', () {
     final m = HitMonitor();
-    m.observe({'1.1.1.1': 20});
-    expect(m.observe({'1.1.1.1': 0}).hits, isEmpty);
-    expect(m.observe({'1.1.1.1': 2}).hits, hasLength(1)); // 从 0 → 2
+    m.observe({'1.1.1.1|src': 20}, targets: {'1.1.1.1|src': '1.1.1.1'});
+    expect(
+      m.observe({'1.1.1.1|src': 0}, targets: {'1.1.1.1|src': '1.1.1.1'}).hits,
+      isEmpty,
+    );
+    expect(
+      m.observe({'1.1.1.1|src': 2}, targets: {'1.1.1.1|src': '1.1.1.1'}).hits,
+      hasLength(1),
+    );
   });
 
   test('reset 后需重新建基线', () {
     final m = HitMonitor();
-    m.observe({'1.1.1.1': 1});
-    expect(m.observe({'1.1.1.1': 2}).hits, hasLength(1));
+    m.observe({'1.1.1.1|src': 1}, targets: {'1.1.1.1|src': '1.1.1.1'});
+    expect(
+      m.observe({'1.1.1.1|src': 2}, targets: {'1.1.1.1|src': '1.1.1.1'}).hits,
+      hasLength(1),
+    );
     m.reset();
     expect(m.primed, isFalse);
-    expect(m.observe({'1.1.1.1': 99}).hits, isEmpty);
+    expect(
+      m.observe({'1.1.1.1|src': 99}, targets: {'1.1.1.1|src': '1.1.1.1'}).hits,
+      isEmpty,
+    );
   });
 }

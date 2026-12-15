@@ -119,7 +119,9 @@ class BlockListPage extends StatelessWidget {
                     const SizedBox(width: 8),
                     Tooltip(
                       message:
-                          '生效缺 ${gaps!.liveGaps} · 持久化缺 ${gaps.persistGaps}',
+                          gaps!.hitLogGaps > 0
+                              ? '生效缺 ${gaps.liveGaps}（LOG ${gaps.hitLogGaps}）· 持久化缺 ${gaps.persistGaps}'
+                              : '生效缺 ${gaps.liveGaps} · 持久化缺 ${gaps.persistGaps}',
                       child: FilledButton.tonalIcon(
                         style: FilledButton.styleFrom(
                           visualDensity: VisualDensity.compact,

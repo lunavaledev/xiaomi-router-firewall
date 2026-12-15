@@ -6,6 +6,61 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'hit_monitor.dart';
+import 'hit_packet_log.dart';
+
+/// 命中日志时间：当天 `HH:mm:ss`，跨天 `MM-dd HH:mm:ss`。
+String formatHitLogTime(DateTime at, {DateTime? now}) {
+  final n = now ?? DateTime.now();
+  final sameDay =
+      at.year == n.year && at.month == n.month && at.day == n.day;
+  final hms =
+      '${_pad2(at.hour)}:${_pad2(at.minute)}:${_pad2(at.second)}';
+  if (sameDay) return hms;
+  return '${_pad2(at.month)}-${_pad2(at.day)} $hms';
+}
+
+/// 旧规则摘要 → 人话标签；已是新人话则原样返回。
+String displayHitRule(String raw) {
+  final s = raw.trim();
+  if (s.isEmpty) return '';
+  if (!s.contains('FORWARD#') && !s.contains('-s') && !s.contains('-d')) {
+    return s;
+  }
+  final labels = <String>[];
+  final seen = <String>{};
+  void add(String label) {
+    if (seen.add(label)) labels.add(label);
+  }
+
+  for (final part in s.split('·')) {
+    final p = part.trim().toLowerCase();
+    if (p.isEmpty) continue;
+    if (p.contains('dns')) {
+      add('DNS');
+      continue;
+    }
+    if (p.contains('https')) {
+      add('HTTPS');
+      continue;
+    }
+    if (p.contains('http')) {
+      add('HTTP');
+      continue;
+    }
+    final hasS = RegExp(r'(^|\s)-s(\s|$)').hasMatch(p) || p.contains('-s/-d');
+    final hasD = RegExp(r'(^|\s)-d(\s|$)').hasMatch(p) || p.contains('-s/-d');
+    if (hasS && hasD) {
+      add('源+目的');
+    } else if (hasS) {
+      add('源');
+    } else if (hasD) {
+      add('目的');
+    }
+  }
+  return labels.isEmpty ? s : labels.join(' · ');
+}
+
+String _pad2(int v) => v.toString().padLeft(2, '0');
 
 /// 单条命中记录。
 class HitLogEntry {
@@ -16,6 +71,8 @@ class HitLogEntry {
     required this.total,
     this.note = '',
     this.rule = '',
+    this.srcIp = '',
+    this.dstIp = '',
   });
 
   final int atMs;
@@ -24,15 +81,28 @@ class HitLogEntry {
   final int total;
   final String note;
 
-  /// 命中时匹配的现网规则摘要。
+  /// 本轮上涨规则的人话标签（旧数据可能仍是 FORWARD#…）。
   final String rule;
+
+  /// 报文源 IP（来自内核 LOG）。
+  final String srcIp;
+
+  /// 报文目的 IP（来自内核 LOG）。
+  final String dstIp;
 
   DateTime get at => DateTime.fromMillisecondsSinceEpoch(atMs);
 
+  /// 展示用规则（兼容旧串）。
+  String get ruleLabel => displayHitRule(rule);
+
   String get body {
     final notePart = note.trim().isEmpty ? '' : '（$note）';
-    final rulePart = rule.trim().isEmpty ? '' : ' · $rule';
-    return '$target$notePart 新增 $delta 包，累计 $total$rulePart';
+    final label = ruleLabel;
+    final rulePart = label.isEmpty ? '' : ' · $label';
+    final pair = (srcIp.isEmpty && dstIp.isEmpty)
+        ? ''
+        : ' $srcIp → $dstIp';
+    return '$target$notePart$pair 新增 $delta 包，累计 $total$rulePart';
   }
 
   factory HitLogEntry.fromAlert(HitAlert alert, {DateTime? at}) {
@@ -44,13 +114,36 @@ class HitLogEntry {
       total: alert.total,
       note: alert.note,
       rule: alert.rule,
+      srcIp: alert.srcIp,
+      dstIp: alert.dstIp,
+    );
+  }
+
+  factory HitLogEntry.fromPacket({
+    required HitPacketEvent event,
+    required String target,
+    required String rule,
+    String note = '',
+    DateTime? at,
+  }) {
+    final t = at ?? DateTime.now();
+    return HitLogEntry(
+      atMs: t.millisecondsSinceEpoch,
+      target: target,
+      delta: 1,
+      total: 1,
+      note: note,
+      rule: rule,
+      srcIp: event.srcIp,
+      dstIp: event.dstIp,
     );
   }
 }
 
 /// 本地命中日志：默认保留 14 天 / 最多 5000 条。
 class HitLogHistory {
-  static const _prefsKey = 'xrf.hit_log_v1';
+  static const _prefsKey = 'xrf.hit_log_v2';
+  static const _legacyPrefsKey = 'xrf.hit_log_v1';
   static const keep = Duration(days: 14);
   static const maxEntries = 5000;
   static const saveEvery = Duration(seconds: 15);
@@ -66,7 +159,7 @@ class HitLogHistory {
   Future<void> load() async {
     final sp = await SharedPreferences.getInstance();
     _entries.clear();
-    final raw = sp.getString(_prefsKey);
+    final raw = sp.getString(_prefsKey) ?? sp.getString(_legacyPrefsKey);
     if (raw == null || raw.isEmpty) return;
     try {
       final list = jsonDecode(raw) as List<dynamic>;
@@ -81,6 +174,8 @@ class HitLogHistory {
         }
         final note = item.length >= 5 ? '${item[4] ?? ''}' : '';
         final rule = item.length >= 6 ? '${item[5] ?? ''}' : '';
+        final srcIp = item.length >= 7 ? '${item[6] ?? ''}'.trim() : '';
+        final dstIp = item.length >= 8 ? '${item[7] ?? ''}'.trim() : '';
         _entries.add(
           HitLogEntry(
             atMs: atMs,
@@ -89,6 +184,8 @@ class HitLogHistory {
             total: total,
             note: note,
             rule: rule,
+            srcIp: srcIp,
+            dstIp: dstIp,
           ),
         );
       }
@@ -110,7 +207,7 @@ class HitLogHistory {
     final sp = await SharedPreferences.getInstance();
     final out = <List<Object>>[
       for (final e in _entries)
-        [e.atMs, e.target, e.delta, e.total, e.note, e.rule],
+        [e.atMs, e.target, e.delta, e.total, e.note, e.rule, e.srcIp, e.dstIp],
     ];
     await sp.setString(_prefsKey, jsonEncode(out));
     _dirty = false;
@@ -119,13 +216,39 @@ class HitLogHistory {
 
   Future<void> flush() => save(force: true);
 
-  /// 追加一批命中；返回新增条数。
+  /// 追加一批计数差分命中；返回新增条数。
   int recordAll(Iterable<HitAlert> alerts, {DateTime? at}) {
     final list = alerts.toList();
     if (list.isEmpty) return 0;
     final stamp = at ?? DateTime.now();
     for (final a in list) {
       _entries.add(HitLogEntry.fromAlert(a, at: stamp));
+    }
+    _dirty = true;
+    _prune(now: stamp);
+    return list.length;
+  }
+
+  /// 追加内核 LOG 解析出的命中（带来源/目的 IP）。
+  int recordPackets(Iterable<HitLogEntry> entries, {DateTime? at}) {
+    final list = entries.toList();
+    if (list.isEmpty) return 0;
+    final stamp = at ?? DateTime.now();
+    for (final e in list) {
+      _entries.add(
+        e.atMs == 0
+            ? HitLogEntry(
+                atMs: stamp.millisecondsSinceEpoch,
+                target: e.target,
+                delta: e.delta,
+                total: e.total,
+                note: e.note,
+                rule: e.rule,
+                srcIp: e.srcIp,
+                dstIp: e.dstIp,
+              )
+            : e,
+      );
     }
     _dirty = true;
     _prune(now: stamp);

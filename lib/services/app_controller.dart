@@ -17,6 +17,7 @@ import '../services/domain_string_rules.dart';
 import '../services/firewall_service.dart';
 import '../services/hit_log_history.dart';
 import '../services/hit_monitor.dart';
+import '../services/hit_packet_log.dart';
 import '../services/state_store.dart';
 import '../services/system_notifier.dart';
 import '../services/wan_public_ip_history.dart';
@@ -138,10 +139,12 @@ class AppController extends ChangeNotifier {
   int _lightRefreshStreak = 0;
   static const int _fullRefreshEvery = 30;
 
-  /// 命中增量 → 本地日志 + 系统通知（同 IP 30s 节流通知）。
+  /// 命中增量 → 系统通知（同目标 30s 节流）；精确 SRC/DST 来自内核 LOG。
   final HitMonitor _hitMonitor = HitMonitor();
   final SystemNotifier _notifier = SystemNotifier();
   final HitLogHistory hitLogs = HitLogHistory();
+  final HitPacketLogDeduper _hitPacketDeduper = HitPacketLogDeduper();
+  bool _hitPacketLogPrimed = false;
 
   /// WAN 实时速率（字节/秒）；首次采样后才 ready。
   String wanIface = '';
@@ -383,6 +386,8 @@ class AppController extends ChangeNotifier {
       wanTxBytes: raw.wanIface.isNotEmpty
           ? raw.wanTxBytes
           : (base?.wanTxBytes ?? 0),
+      // 每轮独立拉取，不沿用上一份
+      hitLogText: raw.hitLogText,
     );
   }
 
@@ -587,6 +592,8 @@ class AppController extends ChangeNotifier {
     snapshot = null;
     _lastSnapshotFp = null;
     _hitMonitor.reset();
+    _hitPacketDeduper.reset();
+    _hitPacketLogPrimed = false;
     _resetWanSpeed();
     _clearConntrack();
     health = HealthState.unknown;
@@ -1240,6 +1247,8 @@ printf '%s\n' "$_found"
 
       // 命中增量 → 系统通知（后台隐藏窗口时也能提醒）
       if (contentChanged) unawaited(_emitHitNotifications(snapshot!));
+      // 内核 LOG → 命中日志（带来源/目的 IP；与计数指纹无关）
+      _ingestHitPacketLogs(snapshot!);
 
       // 按切片通知：计数变化只打 snapshot；健康变化只打 session
       if (contentChanged) _emitSnapshot();
@@ -1395,24 +1404,38 @@ printf '%s\n' "$_found"
     }
   }
 
-  /// 统计生效/持久化缺口（启用中的目标）。
-  ({int liveGaps, int persistGaps}) countHealGaps(Snapshot snap) {
+  /// 统计生效/持久化缺口（启用中的目标；含「有 DROP 无命中 LOG」）。
+  ({int liveGaps, int persistGaps, int hitLogGaps}) countHealGaps(Snapshot snap) {
     final enabledIps = targets.where((t) => t.enabled);
     final enabledDomains = domains.where((t) => t.enabled);
-    final liveGaps =
+    final dropGaps =
         enabledIps.where((t) => !snap.forwardBlocked(t.ip)).length +
         enabledDomains
             .where((t) => !DomainStringRules.fullyLive(snap, t))
+            .length;
+    final hitLogGaps =
+        enabledIps
+            .where((t) =>
+                snap.forwardBlocked(t.ip) && !snap.forwardHitLogPresent(t.ip))
+            .length +
+        enabledDomains
+            .where((t) =>
+                DomainStringRules.fullyLive(snap, t) &&
+                !DomainStringRules.hitLogLive(snap, t))
             .length;
     final persistGaps =
         enabledIps.where((t) => !snap.persisted(t.ip)).length +
         enabledDomains
             .where((t) => !DomainStringRules.fullyPersisted(snap, t))
             .length;
-    return (liveGaps: liveGaps, persistGaps: persistGaps);
+    return (
+      liveGaps: dropGaps + hitLogGaps,
+      persistGaps: persistGaps,
+      hitLogGaps: hitLogGaps,
+    );
   }
 
-  /// 一键愈合：补齐现网 DROP 与 `/etc/firewall.user` 持久化。
+  /// 一键愈合：补齐现网 DROP / 命中 LOG 与 `/etc/firewall.user` 持久化。
   ///
   /// 只补缺失项并写文件，**不**走 `applyAll` / `firewall reload`，避免管理会话断线。
   Future<void> healAll() async {
@@ -1431,13 +1454,14 @@ printf '%s\n' "$_found"
 
       final gaps = countHealGaps(snap);
       if (gaps.liveGaps == 0 && gaps.persistGaps == 0) {
-        statusMessage = '无需愈合：生效与持久化均已完整';
+        statusMessage = '无需愈合：生效、命中 LOG 与持久化均已完整';
         log('[OK] ${statusMessage!}');
         _emitSession();
         return;
       }
 
       Future<OperationReport> runHeal() async {
+        // 仅持久化缺口且现网（含 LOG）完整时，只写文件
         if (gaps.liveGaps == 0) {
           return _fw!.syncPersistence(targets, domains: domains);
         }
@@ -1461,15 +1485,16 @@ printf '%s\n' "$_found"
       snapshot = report.snapshot ?? snapshot;
       if (snapshot != null) _lastSnapshotFp = _snapshotFingerprint(snapshot!);
       log(
-        '[HEAL] 生效缺失 ${gaps.liveGaps}、持久化缺失 ${gaps.persistGaps}\n'
-        '${report.toPlainText()}',
+        '[HEAL] 生效/LOG 缺失 ${gaps.liveGaps}（其中缺 LOG ${gaps.hitLogGaps}）、'
+        '持久化缺失 ${gaps.persistGaps}\n${report.toPlainText()}',
       );
 
       await refreshSnapshot(silent: true, force: true);
       final after = snapshot == null ? gaps : countHealGaps(snapshot!);
-      statusMessage = '愈合完成：仍缺生效 ${after.liveGaps}、持久化 ${after.persistGaps}';
+      statusMessage =
+          '愈合完成：仍缺生效/LOG ${after.liveGaps}、持久化 ${after.persistGaps}';
       if (after.liveGaps == 0 && after.persistGaps == 0) {
-        statusMessage = '愈合完成：生效与持久化已对齐';
+        statusMessage = '愈合完成：生效、命中 LOG 与持久化已对齐';
       }
       log('[HEAL] ${statusMessage!}');
       _emitSession();
@@ -1674,76 +1699,119 @@ printf '%s\n' "$_found"
 
   // ------------------------------------------------------------------ 命中通知
 
-  Map<String, int> _enabledHitMap(Snapshot snap) {
-    final map = <String, int>{};
+  /// 启用目标下各规则维度的当前包计数（IP 源/目的、域名通道分开）。
+  List<HitRuleSample> _enabledHitSamples(Snapshot snap) {
+    final out = <HitRuleSample>[];
     for (final t in targets) {
       if (!t.enabled) continue;
-      map[t.ip] = snap.hitPackets(t.ip);
+      final note = t.note.trim();
+      for (final c in snap.hitRuleCounters(t.ip)) {
+        out.add(
+          HitRuleSample(
+            key: c.key,
+            target: t.ip,
+            rule: c.rule,
+            packets: c.packets,
+            note: note,
+          ),
+        );
+      }
     }
     for (final t in domains) {
       if (!t.enabled) continue;
       final name = DomainStringRules.normalize(t.domain);
-      map[name] = DomainStringRules.hitPackets(snap, t);
+      if (name.isEmpty) continue;
+      final note = t.note.trim();
+      for (final c in DomainStringRules.hitRuleCounters(snap, t)) {
+        out.add(
+          HitRuleSample(
+            key: c.key,
+            target: name,
+            rule: c.rule,
+            packets: c.packets,
+            note: note,
+          ),
+        );
+      }
     }
-    return map;
+    return out;
   }
 
-  Map<String, String> _enabledNoteMap() {
-    final map = <String, String>{};
-    for (final t in targets) {
-      if (!t.enabled) continue;
-      if (t.note.trim().isNotEmpty) map[t.ip] = t.note.trim();
-    }
-    for (final t in domains) {
-      if (!t.enabled) continue;
-      final name = DomainStringRules.normalize(t.domain);
-      if (t.note.trim().isNotEmpty) map[name] = t.note.trim();
-    }
-    return map;
-  }
-
-  Map<String, String> _enabledRuleMap(Snapshot snap) {
-    final map = <String, String>{};
-    for (final t in targets) {
-      if (!t.enabled) continue;
-      final s = snap.hitRuleSummary(t.ip);
-      if (s.isNotEmpty) map[t.ip] = s;
-    }
-    for (final t in domains) {
-      if (!t.enabled) continue;
-      final name = DomainStringRules.normalize(t.domain);
-      final s = DomainStringRules.hitRuleSummary(snap, t);
-      if (s.isNotEmpty) map[name] = s;
-    }
-    return map;
-  }
-
-  /// 连接成功后只建基线，不因历史命中弹通知。
+  /// 连接成功后只建基线，不因历史命中弹通知 / 刷历史 dmesg。
   void _primeHitBaseline(Snapshot snap) {
     _hitMonitor.reset();
-    _hitMonitor.observe(
-      _enabledHitMap(snap),
-      notes: _enabledNoteMap(),
-      rules: _enabledRuleMap(snap),
-    );
+    _hitMonitor.observeSamples(_enabledHitSamples(snap));
+    _hitPacketDeduper.reset();
+    _hitPacketLogPrimed = false;
+    _ingestHitPacketLogs(snap);
   }
 
   Future<void> _emitHitNotifications(Snapshot snap) async {
-    final result = _hitMonitor.observe(
-      _enabledHitMap(snap),
-      notes: _enabledNoteMap(),
-      rules: _enabledRuleMap(snap),
-    );
-    if (result.hits.isNotEmpty) {
-      hitLogs.recordAll(result.hits);
-      _emitHitLogs();
-      unawaited(hitLogs.save());
-    }
+    final result = _hitMonitor.observeSamples(_enabledHitSamples(snap));
+    // 本地命中日志改由内核 LOG 提供 SRC/DST；计数差分只驱动通知
     if (result.alerts.isEmpty) return;
     for (final a in result.alerts) {
       log('[HIT] ${a.body}');
     }
     await _notifier.showHitAlerts(result.alerts);
+  }
+
+  /// 解析快照中的 XRF: 内核日志，写入本地命中日志（含 SRC/DST）。
+  void _ingestHitPacketLogs(Snapshot snap) {
+    final parsed = parseHitPacketLog(snap.hitLogText);
+    if (!_hitPacketLogPrimed) {
+      // 连接后首轮只建去重基线，避免历史 dmesg 刷屏
+      _hitPacketDeduper.takeNew(parsed);
+      _hitPacketLogPrimed = true;
+      return;
+    }
+    final fresh = _hitPacketDeduper.takeNew(parsed);
+    if (fresh.isEmpty) return;
+
+    final ipNotes = <String, String>{
+      for (final t in targets)
+        if (t.enabled && t.note.trim().isNotEmpty) t.ip: t.note.trim(),
+    };
+    final enabledIps = <String>{
+      for (final t in targets)
+        if (t.enabled) t.ip,
+    };
+
+    final rows = <HitLogEntry>[];
+    for (final ev in fresh) {
+      String target;
+      String rule;
+      String note;
+      if (enabledIps.contains(ev.srcIp)) {
+        target = ev.srcIp;
+        rule = '源';
+        note = ipNotes[ev.srcIp] ?? '';
+      } else if (enabledIps.contains(ev.dstIp)) {
+        target = ev.dstIp;
+        rule = '目的';
+        note = ipNotes[ev.dstIp] ?? '';
+      } else {
+        // 域名 string 等：对端多为公网 IP，记目的侧便于查阅
+        target = ev.dstIp.isNotEmpty ? ev.dstIp : ev.srcIp;
+        rule = '';
+        note = '';
+      }
+      rows.add(
+        HitLogEntry.fromPacket(
+          event: ev,
+          target: target,
+          rule: rule,
+          note: note,
+        ),
+      );
+    }
+    if (rows.isEmpty) return;
+    hitLogs.recordPackets(rows);
+    _emitHitLogs();
+    unawaited(hitLogs.save());
+    for (final r in rows) {
+      log('[HIT] ${r.body}');
+    }
   }
 
   // ------------------------------------------------------------------ 版本更新

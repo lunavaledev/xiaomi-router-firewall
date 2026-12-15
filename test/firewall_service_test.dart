@@ -115,17 +115,21 @@ num   pkts bytes target     prot opt in     out     source               destina
           .where((l) => l.trim().startsWith('iptables'))
           .where((l) => l.contains('192.168.31.165'))
           .length;
-      expect(ruleLines, 2, reason: '仅双向 FORWARD，不含重复');
+      // 双向 FORWARD ×（DROP + LOG）= 4
+      expect(ruleLines, 4, reason: '双向 FORWARD 各含 DROP+LOG，不含重复');
       expect(twice.contains('echo hello'), isTrue);
+      expect(twice.contains('-j LOG'), isTrue);
     });
 
     test('默认只生成双向 FORWARD，不生成 INPUT', () {
       final block = FirewallService.renderPersistenceBlockStatic([
         BlockTarget(ip: '165.154.6.81'),
       ]);
-      expect(RegExp(r'iptables -I FORWARD 1 -s 165\.154\.6\.81').allMatches(block).length, 1);
-      expect(RegExp(r'iptables -I FORWARD 1 -d 165\.154\.6\.81').allMatches(block).length, 1);
+      // 每方向 DROP+LOG 各 2 条
+      expect(RegExp(r'iptables -I FORWARD 1 -s 165\.154\.6\.81').allMatches(block).length, 2);
+      expect(RegExp(r'iptables -I FORWARD 1 -d 165\.154\.6\.81').allMatches(block).length, 2);
       expect(block.contains('iptables -I INPUT'), isFalse);
+      expect(block.contains('-j LOG'), isTrue);
     });
 
     test('显式开启 blockInput 才生成 INPUT 规则', () {
@@ -135,6 +139,7 @@ num   pkts bytes target     prot opt in     out     source               destina
       expect(block.contains('iptables -I INPUT 1 -s 192.168.1.165'), isTrue);
       expect(block.contains('iptables -I FORWARD 1 -s 192.168.1.165'), isTrue);
       expect(block.contains('iptables -I FORWARD 1 -d 192.168.1.165'), isTrue);
+      expect(block.contains('-j LOG'), isTrue);
     });
   });
 
@@ -176,10 +181,49 @@ num   pkts bytes target     prot opt in     out     source               destina
       expect(snap.inputBlocked('192.168.1.165'), isFalse);
       expect(snap.persisted('192.168.1.165'), isTrue);
       expect(snap.persisted('165.154.6.81'), isFalse);
+      expect(snap.hitRuleSummary('192.168.1.165'), '源 · 目的');
       expect(
-        snap.hitRuleSummary('192.168.1.165'),
-        'FORWARD#1 -s · FORWARD#2 -d',
+        snap.hitRuleCounters('192.168.1.165').map((e) => e.rule).toList(),
+        ['源', '目的'],
       );
+      expect(snap.forwardHitLogPresent('192.168.1.165'), isFalse);
+    });
+
+    test('forwardHitLogPresent 识别 LOG 规则', () {
+      final snap = Snapshot(
+        host: '192.168.31.1',
+        transport: Transport.ssh,
+        takenAt: DateTime(2026, 1, 1),
+        kernel: '',
+        model: '',
+        rules: [
+          LiveRule(
+            chain: 'FORWARD',
+            lineNumber: 1,
+            target: 'LOG',
+            source: '192.168.1.165',
+            destination: '0.0.0.0/0',
+            packets: 0,
+            bytes: 0,
+            raw: '',
+          ),
+          LiveRule(
+            chain: 'FORWARD',
+            lineNumber: 2,
+            target: 'DROP',
+            source: '192.168.1.165',
+            destination: '0.0.0.0/0',
+            packets: 0,
+            bytes: 0,
+            raw: '',
+          ),
+        ],
+        firewallUser: '',
+        arpTable: '',
+        interfaces: '',
+      );
+      expect(snap.forwardBlocked('192.168.1.165'), isTrue);
+      expect(snap.forwardHitLogPresent('192.168.1.165'), isTrue);
     });
   });
 }

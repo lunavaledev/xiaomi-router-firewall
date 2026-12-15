@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xiaomi_router_firewall/services/hit_log_history.dart';
 import 'package:xiaomi_router_firewall/services/hit_monitor.dart';
+import 'package:xiaomi_router_firewall/services/hit_packet_log.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -44,6 +45,24 @@ void main() {
     expect(h2.entries.single.delta, 4);
     expect(h2.entries.single.total, 40);
     expect(h2.entries.single.rule, 'FORWARD#12 -s');
+    expect(h2.entries.single.srcIp, '');
+  });
+
+  test('recordPackets 保存来源/目的', () async {
+    final h = HitLogHistory();
+    h.recordPackets([
+      HitLogEntry.fromPacket(
+        event: const HitPacketEvent(srcIp: '10.0.0.1', dstIp: '8.8.8.8'),
+        target: '8.8.8.8',
+        rule: '目的',
+      ),
+    ]);
+    await h.flush();
+    final h2 = HitLogHistory();
+    await h2.load();
+    expect(h2.entries.single.srcIp, '10.0.0.1');
+    expect(h2.entries.single.dstIp, '8.8.8.8');
+    expect(h2.entries.single.rule, '目的');
   });
 
   test('clear 清空并落盘', () async {
@@ -57,5 +76,32 @@ void main() {
     final h2 = HitLogHistory();
     await h2.load();
     expect(h2.length, 0);
+  });
+
+  test('formatHitLogTime 当天只显示时分秒', () {
+    final now = DateTime(2026, 12, 15, 10, 0, 0);
+    final same = DateTime(2026, 12, 15, 9, 19, 7);
+    final other = DateTime(2026, 12, 14, 23, 1, 2);
+    expect(formatHitLogTime(same, now: now), '09:19:07');
+    expect(formatHitLogTime(other, now: now), '12-14 23:01:02');
+  });
+
+  test('displayHitRule 旧串映射为人话', () {
+    expect(displayHitRule('FORWARD#12 -s · FORWARD#13 -d'), '源 · 目的');
+    expect(displayHitRule('FORWARD#9 -s'), '源');
+    expect(displayHitRule('FORWARD#20 DNS · FORWARD#22 HTTPS'), 'DNS · HTTPS');
+    expect(displayHitRule('源'), '源');
+    expect(displayHitRule(''), '');
+  });
+
+  test('HitLogEntry.ruleLabel 兼容旧数据', () {
+    const e = HitLogEntry(
+      atMs: 0,
+      target: '1.1.1.1',
+      delta: 1,
+      total: 1,
+      rule: 'FORWARD#1 -d',
+    );
+    expect(e.ruleLabel, '目的');
   });
 }
