@@ -80,6 +80,12 @@ class BasicInfoPage extends StatelessWidget {
                     style: TextStyle(fontSize: 12.5, color: muted),
                   ),
                 ],
+                if (c.launchAtStartupSupported) ...[
+                  const SizedBox(height: 10),
+                  Divider(color: SemanticColors.border(context)),
+                  const SizedBox(height: 4),
+                  _LaunchAtStartupRow(controller: c),
+                ],
               ],
             ),
           ),
@@ -362,6 +368,53 @@ class _IfaceTile extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _LaunchAtStartupRow extends StatelessWidget {
+  const _LaunchAtStartupRow({required this.controller});
+
+  final AppController controller;
+
+  Future<void> _toggle(BuildContext context, bool value) async {
+    try {
+      await controller.setLaunchAtStartup(value);
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('设置开机启动失败：$e')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final muted = SemanticColors.muted(context);
+    return Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '开机启动',
+                style: TextStyle(fontSize: 11.5, color: muted, fontWeight: FontWeight.w600),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '登录系统后自动运行，已保存凭据时会自动连接路由器。',
+                style: TextStyle(fontSize: 12.5, color: muted),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 12),
+        Switch(
+          value: controller.launchAtStartup,
+          onChanged: controller.launchAtStartupBusy ? null : (v) => _toggle(context, v),
+        ),
+      ],
     );
   }
 }

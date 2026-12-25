@@ -1,4 +1,4 @@
-﻿; Inno Setup script for Xiaomi Router Firewall (Windows x64)
+; Inno Setup script for Xiaomi Router Firewall (Windows x64)
 ; Built by CI after `flutter build windows --release`.
 ;
 ; Required defines (passed via /D):
@@ -64,6 +64,10 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+
+[Registry]
+; 仅在卸载时清理软件内「开机启动」写入的值（名称须与 lib/services/launch_at_startup.dart 一致）。
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "XiaomiFirewallManager"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent

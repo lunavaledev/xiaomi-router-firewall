@@ -18,6 +18,7 @@ import '../services/firewall_service.dart';
 import '../services/hit_log_history.dart';
 import '../services/hit_monitor.dart';
 import '../services/hit_packet_log.dart';
+import '../services/launch_at_startup.dart';
 import '../services/state_store.dart';
 import '../services/system_notifier.dart';
 import '../services/wan_public_ip_history.dart';
@@ -75,6 +76,35 @@ class AppController extends ChangeNotifier {
     final latest = latestRelease;
     if (latest == null) return null;
     return AppUpdateService.pickAsset(latest.assets);
+  }
+
+  /// 开机自启动（与版本信息同属「本机软件」，复用 updateTick 刷新）。
+  final LaunchAtStartup _autostart = LaunchAtStartup();
+  bool get launchAtStartupSupported => _autostart.isSupported;
+  bool launchAtStartup = false;
+  bool launchAtStartupBusy = false;
+
+  Future<void> setLaunchAtStartup(bool enabled) async {
+    if (launchAtStartupBusy) return;
+    launchAtStartupBusy = true;
+    updateTick.bump();
+    try {
+      await _autostart.setEnabled(enabled);
+      log('[SYS] 开机启动已${enabled ? '开启' : '关闭'}');
+    } catch (e) {
+      log('[SYS] 设置开机启动失败：$e');
+      rethrow;
+    } finally {
+      launchAtStartup = await _autostart.isEnabled();
+      launchAtStartupBusy = false;
+      updateTick.bump();
+    }
+  }
+
+  Future<void> _loadLaunchAtStartup() async {
+    await _autostart.refreshIfEnabled();
+    launchAtStartup = await _autostart.isEnabled();
+    updateTick.bump();
   }
 
   // ---- 配置
@@ -235,6 +265,7 @@ class AppController extends ChangeNotifier {
     // 提前申请通知权限，避免首次命中时才弹系统对话框
     unawaited(_notifier.ensurePermission());
     unawaited(checkForUpdate(silent: true));
+    unawaited(_loadLaunchAtStartup());
     _emitSession();
     _emitTargets();
   }
